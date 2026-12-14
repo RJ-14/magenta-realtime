@@ -1,0 +1,139 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Latency benchmark for Magenta RealTime on Windows / NVIDIA CUDA GPUs.
+
+Measures exact per-frame latency (ms/frame) and Real-Time Factor (RTF = ms / 40.0)
+for ``mrt2_small``, ``mrt2_base``, and ``mrt3_base`` across FP32, W8A32, and W4A32
+with and without CUDA Graphs.
+
+Usage:
+    python examples/windows/bench_cuda.py --model mrt2_small --bits 4 --steps 100
+    python examples/windows/bench_cuda.py --model mrt2_base --bits 4 --group-size 64 --steps 100
+"""
+
+from __future__ import annotations
+
+import argparse
+import time
+
+import numpy as np
+import torch
+
+from magenta_rt.torch.cuda_graph_runner import CUDAGraphFrameRunner
+from magenta_rt.torch.quantize import has_cuda_extension, quantize_model
+from magenta_rt.torch.system import (
+    DEFAULT_PIANO_MUSICCOCA_TOKENS,
+    MagentaRTTorchSampler,
+    build_mrt2_conditioning_frame,
+)
+
+
+def run_benchmark(
+    model_name: str,
+    bits: int | None,
+    group_size: int | None,
+    steps: int,
+    warmup: int,
+    use_cuda_graph: bool,
+    device_str: str | None,
+) -> None:
+  device = torch.device(
+      device_str if device_str else ("cuda" if torch.cuda.is_available() else "cpu")
+  )
+  print(f"=== Magenta RealTime CUDA Benchmark ===")
+  print(f"  Model:          {model_name}")
+  print(f"  Device:         {device}" + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
+  print(f"  Quantization:   {'FP32' if bits is None else f'W{bits}A32 (group_size={group_size or (32 if bits == 4 else 64)})'}")
+  print(f"  CUDA Extension: {'INSTALLED (fast sm_61 kernel)' if has_cuda_extension() else 'NOT BUILT (PyTorch fallback)'}")
+  print(f"  CUDA Graph:     {use_cuda_graph and device.type == 'cuda'}")
+
+  sampler = MagentaRTTorchSampler(model_name).eval()
+  sampler.to(device)
+  if bits is not None:
+    quantize_model(sampler.depthformer, bits=bits, group_size=group_size)
+
+  if device.type == "cuda":
+    vram_mb = torch.cuda.memory_allocated(device) / (1024 * 1024)
+    print(f"  Allocated VRAM: {vram_mb:.1f} MB")
+
+  runner = CUDAGraphFrameRunner(
+      sampler.depthformer,
+      sampler.spectrostream,
+      batch_size=1,
+      device=device,
+      use_cuda_graph=use_cuda_graph,
+      warmup_steps=warmup,
+  )
+
+  cond = build_mrt2_conditioning_frame(
+      sampler.config.input_configs,
+      musiccoca_tokens=list(DEFAULT_PIANO_MUSICCOCA_TOKENS),
+  )
+  cond_t = torch.from_numpy(cond.reshape(1, 1, -1))
+
+  # Extra warmup before timed loop
+  for _ in range(warmup):
+    runner.step(cond_t)
+  if device.type == "cuda":
+    torch.cuda.synchronize(device)
+
+  times_ms = []
+  for _ in range(steps):
+    t0 = time.perf_counter()
+    runner.step(cond_t)
+    if device.type == "cuda":
+      torch.cuda.synchronize(device)
+    times_ms.append((time.perf_counter() - t0) * 1000.0)
+
+  arr = np.array(times_ms, dtype=np.float64)
+  mean_ms = float(arr.mean())
+  p50_ms = float(np.percentile(arr, 50))
+  p95_ms = float(np.percentile(arr, 95))
+  p99_ms = float(np.percentile(arr, 99))
+  rtf = mean_ms / 40.0
+  status = "REAL-TIME OK (< 40.0 ms)" if p95_ms < 40.0 else "BELOW REAL-TIME (>= 40.0 ms)"
+
+  print(f"\nResults over {steps} frames (budget = 40.0 ms/frame @ 25 Hz):")
+  print(f"  Mean: {mean_ms:6.2f} ms  (RTF = {rtf:.3f}x)")
+  print(f"  P50:  {p50_ms:6.2f} ms")
+  print(f"  P95:  {p95_ms:6.2f} ms")
+  print(f"  P99:  {p99_ms:6.2f} ms")
+  print(f"  Status: {status}")
+
+
+def main() -> None:
+  parser = argparse.ArgumentParser(description="Benchmark Magenta RealTime PyTorch/CUDA latency")
+  parser.add_argument("--model", default="mrt2_small", choices=["mrt2_tiny", "mrt2_small", "mrt2_base", "mrt3_base"])
+  parser.add_argument("--bits", type=int, default=4, choices=[0, 4, 8])
+  parser.add_argument("--group-size", type=int, default=None)
+  parser.add_argument("--steps", type=int, default=50)
+  parser.add_argument("--warmup", type=int, default=5)
+  parser.add_argument("--no-cuda-graph", action="store_true")
+  parser.add_argument("--device", type=str, default=None)
+  args = parser.parse_args()
+
+  run_benchmark(
+      model_name=args.model,
+      bits=None if args.bits == 0 else args.bits,
+      group_size=args.group_size,
+      steps=args.steps,
+      warmup=args.warmup,
+      use_cuda_graph=not args.no_cuda_graph,
+      device_str=args.device,
+  )
+
+
+if __name__ == "__main__":
+  main()

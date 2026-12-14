@@ -1,0 +1,312 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Windows Real-Time Magenta RT2 Host Server (Phase A+).
+
+Serves the official MRT2 React UI (``examples/mrt2/ui/dist``) with an injected
+WebSocket shim for ``window.webkit.messageHandlers.auHost`` so the exact macOS
+UI drives ``TorchRealtimeEngine`` over CUDA + WASAPI/ASIO + MIDI.
+
+Usage:
+    python examples/windows/server.py --model mrt2_small --bits 4
+    python examples/windows/server.py --model mrt2_base --checkpoint path/to/mrt2_base.safetensors --bits 4
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+import uvicorn
+
+from magenta_rt.torch.system import TorchRealtimeEngine
+
+logger = logging.getLogger(__name__)
+
+# Injected into examples/mrt2/ui/dist/index.html so the Mac WKWebView bridge
+# transparently talks over WebSocket to this Python host (Phase A+).
+_WS_BRIDGE_SHIM = """
+<script>
+(function() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = proto + '//' + location.host + '/ws';
+  let ws = null;
+  const queue = [];
+
+  function connect() {
+    ws = new WebSocket(wsUrl);
+    ws.onopen = () => {
+      while (queue.length > 0) {
+        ws.send(JSON.stringify(queue.shift()));
+      }
+      ws.send(JSON.stringify({type: 'uiReady'}));
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.kind === 'state' && typeof window.updateState === 'function') {
+          window.updateState(msg.payload);
+        } else if (msg.kind === 'event' && typeof window.handleNativeEvent === 'function') {
+          window.handleNativeEvent(msg.payload);
+        }
+      } catch (err) {
+        console.error('[MRT-Win] Bridge message error:', err);
+      }
+    };
+    ws.onclose = () => setTimeout(connect, 1000);
+  }
+
+  window.webkit = window.webkit || {};
+  window.webkit.messageHandlers = window.webkit.messageHandlers || {};
+  window.webkit.messageHandlers.auHost = {
+    postMessage: function(msg) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+      } else {
+        queue.push(msg);
+      }
+    }
+  };
+  connect();
+})();
+</script>
+"""
+
+_FALLBACK_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Magenta RealTime — Windows CUDA Host</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #111318; color: #e8ecf2; margin: 0; padding: 24px; }
+  .card { max-width: 760px; margin: 0 auto; background: #1a1e27; border: 1px solid #2b3242; border-radius: 12px; padding: 24px; }
+  h1 { margin-top: 0; font-size: 20px; }
+  .row { display: flex; gap: 12px; align-items: center; margin: 12px 0; }
+  input[type=text] { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #394256; background: #0f1218; color: #fff; }
+  button { padding: 10px 18px; border-radius: 8px; border: 0; background: #4f7cff; color: #fff; font-weight: 600; cursor: pointer; }
+  button.stop { background: #d94b5c; }
+  .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 16px; }
+  .metric { background: #11141c; padding: 12px; border-radius: 8px; text-align: center; }
+  .metric .val { font-size: 20px; font-weight: 700; color: #6ee7b7; }
+  .metric .lbl { font-size: 12px; color: #94a3b8; }
+  label { width: 150px; font-size: 14px; color: #cbd5e1; }
+  input[type=range] { flex: 1; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Magenta RealTime — Windows CUDA Host (Phase A+)</h1>
+  <p style="color:#94a3b8;font-size:13px;">Tip: Run <code>npm --prefix examples/mrt2/ui run build</code> to load the full macOS MRT2 React UI automatically.</p>
+  <div class="row">
+    <button id="playBtn">Play</button>
+    <button id="resetBtn" style="background:#334155;">Reset State</button>
+    <span id="modelLbl" style="color:#94a3b8;font-size:13px;"></span>
+  </div>
+  <div class="row">
+    <input id="promptInput" type="text" value="warm analog synth pads" />
+    <button id="applyPromptBtn">Apply Prompt</button>
+  </div>
+  <div class="row"><label>Temperature (<span id="tempVal">1.1</span>)</label><input id="tempSlider" type="range" min="0.2" max="2.0" step="0.05" value="1.1" /></div>
+  <div class="row"><label>Top-K (<span id="topkVal">50</span>)</label><input id="topkSlider" type="range" min="1" max="200" step="1" value="50" /></div>
+  <div class="row"><label>Style CFG (<span id="cfgVal">1.6</span>)</label><input id="cfgSlider" type="range" min="0.0" max="5.0" step="0.2" value="1.6" /></div>
+  <div class="metrics">
+    <div class="metric"><div class="val" id="mFrameMs">0.0 ms</div><div class="lbl">Frame Time (&lt;40 ms)</div></div>
+    <div class="metric"><div class="val" id="mRtf">0.00x</div><div class="lbl">RTF (&lt;1.0 = RT)</div></div>
+    <div class="metric"><div class="val" id="mBuf">0%</div><div class="lbl">Audio Buffer</div></div>
+    <div class="metric"><div class="val" id="mDrop">0</div><div class="lbl">Dropped</div></div>
+  </div>
+</div>
+""" + _WS_BRIDGE_SHIM + """
+<script>
+  let playing = false;
+  const post = (m) => window.webkit.messageHandlers.auHost.postMessage(m);
+  document.getElementById('playBtn').onclick = () => post({type: 'togglePlay', value: !playing});
+  document.getElementById('resetBtn').onclick = () => post({type: 'resetModel'});
+  document.getElementById('applyPromptBtn').onclick = () => {
+    const text = document.getElementById('promptInput').value;
+    post({type: 'textPrompts', value: [{text, weight: 1.0}]});
+  };
+  document.getElementById('tempSlider').oninput = (e) => {
+    document.getElementById('tempVal').textContent = e.target.value;
+    post({type: 'param', index: 0, value: parseFloat(e.target.value)});
+  };
+  document.getElementById('topkSlider').oninput = (e) => {
+    document.getElementById('topkVal').textContent = e.target.value;
+    post({type: 'param', index: 1, value: parseInt(e.target.value, 10)});
+  };
+  document.getElementById('cfgSlider').oninput = (e) => {
+    document.getElementById('cfgVal').textContent = e.target.value;
+    post({type: 'param', index: 3, value: parseFloat(e.target.value)});
+  };
+  window.updateState = (s) => {
+    playing = !!s.isPlaying;
+    const btn = document.getElementById('playBtn');
+    btn.textContent = playing ? 'Stop' : 'Play';
+    btn.className = playing ? 'stop' : '';
+    if (s.modelName) document.getElementById('modelLbl').textContent = 'Model: ' + s.modelName;
+    if (s.metrics) {
+      document.getElementById('mFrameMs').textContent = (s.metrics.frameMs ?? 0).toFixed(1) + ' ms';
+      document.getElementById('mRtf').textContent = (s.metrics.generationRtf ?? 0).toFixed(2) + 'x';
+      const pct = s.metrics.bufferCap ? Math.round((s.metrics.bufferAvail / s.metrics.bufferCap) * 100) : 0;
+      document.getElementById('mBuf').textContent = pct + '%';
+      document.getElementById('mDrop').textContent = String(s.metrics.droppedFrames ?? 0);
+    }
+  };
+</script>
+</body>
+</html>
+"""
+
+
+def _handle_ui_message(engine: TorchRealtimeEngine, msg: dict[str, Any]) -> dict[str, Any] | None:
+  """Dispatches a single ``MRT2Message`` from the React UI to ``TorchRealtimeEngine``."""
+  mtype = msg.get("type")
+  if mtype == "togglePlay":
+    val = msg.get("value")
+    if val is None:
+      engine.set_playing(not engine._playing)
+    else:
+      engine.set_playing(bool(val))
+  elif mtype == "param":
+    engine.set_param(int(msg["index"]), float(msg["value"]))
+  elif mtype == "textPrompts":
+    engine.set_text_prompts(msg.get("value", []))
+    if "seq" in msg:
+      return {"kind": "event", "payload": {"name": "promptsApplied", "value": msg["seq"]}}
+  elif mtype == "kbdNote":
+    engine.note_event(int(msg["note"]), bool(msg["on"]))
+  elif mtype == "resetModel":
+    engine.reset_model()
+  elif mtype == "uiReady":
+    pass
+  elif mtype == "log":
+    logger.info("[UI] %s", msg.get("value", ""))
+  return None
+
+
+def create_app(
+    engine: TorchRealtimeEngine,
+    ui_dist_dir: Path | None = None,
+) -> FastAPI:
+  """Creates the FastAPI app serving the MRT2 UI + WebSocket engine bridge."""
+  app = FastAPI(title="Magenta RealTime Windows Host")
+
+  if ui_dist_dir is None:
+    repo_root = Path(__file__).resolve().parents[2]
+    ui_dist_dir = repo_root / "examples" / "mrt2" / "ui" / "dist"
+
+  index_html_path = ui_dist_dir / "index.html"
+  has_built_ui = index_html_path.exists()
+
+  @app.get("/", response_class=HTMLResponse)
+  async def serve_index() -> HTMLResponse:
+    if has_built_ui:
+      html = index_html_path.read_text(encoding="utf-8")
+      if "</head>" in html:
+        html = html.replace("</head>", _WS_BRIDGE_SHIM + "\n</head>", 1)
+      else:
+        html = _WS_BRIDGE_SHIM + html
+      return HTMLResponse(html)
+    return HTMLResponse(_FALLBACK_HTML)
+
+  @app.get("/api/state")
+  async def api_state() -> dict[str, Any]:
+    return engine.get_ui_state()
+
+  @app.websocket("/ws")
+  async def ws_endpoint(ws: WebSocket) -> None:
+    await ws.accept()
+    stop_push = asyncio.Event()
+
+    async def push_telemetry() -> None:
+      while not stop_push.is_set():
+        try:
+          await ws.send_json({"kind": "state", "payload": engine.get_ui_state()})
+        except Exception:
+          break
+        await asyncio.sleep(0.05)  # 20 Hz UI telemetry
+
+    push_task = asyncio.create_task(push_telemetry())
+    try:
+      while True:
+        raw = await ws.receive_text()
+        msg = json.loads(raw)
+        evt = _handle_ui_message(engine, msg)
+        if evt is not None:
+          await ws.send_json(evt)
+        await ws.send_json({"kind": "state", "payload": engine.get_ui_state()})
+    except WebSocketDisconnect:
+      pass
+    finally:
+      stop_push.set()
+      push_task.cancel()
+
+  if has_built_ui:
+    assets_dir = ui_dist_dir / "assets"
+    if assets_dir.exists():
+      app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+  return app
+
+
+def main() -> None:
+  parser = argparse.ArgumentParser(description="Magenta RealTime Windows CUDA Server")
+  parser.add_argument(
+      "--model",
+      default="mrt2_small",
+      choices=["mrt2_small", "mrt2_base", "mrt2_tiny"],
+      help="Model variant to run (default: mrt2_small).",
+  )
+  parser.add_argument("--checkpoint", type=str, default=None, help="Path to .safetensors checkpoint.")
+  parser.add_argument("--resources", type=str, default=None, help="Path to resources/ dir containing musiccoca/.")
+  parser.add_argument("--device", type=str, default=None, help="cuda or cpu (default: auto).")
+  parser.add_argument("--bits", type=int, default=4, choices=[0, 4, 8], help="Weight quantization bits (0=FP32, 4=W4A32, 8=W8A32).")
+  parser.add_argument("--group-size", type=int, default=None, help="Quantization group size (default: 32 for 4-bit, 64 for 8-bit).")
+  parser.add_argument("--no-cuda-graph", action="store_true", help="Disable CUDA Graph capture.")
+  parser.add_argument("--no-audio", action="store_true", help="Disable local audio playback.")
+  parser.add_argument("--host", default="127.0.0.1")
+  parser.add_argument("--port", type=int, default=8765)
+  args = parser.parse_args()
+
+  logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+  engine = TorchRealtimeEngine(
+      model_name=args.model,
+      checkpoint_path=args.checkpoint,
+      resources_dir=args.resources,
+      device=args.device,
+      bits=None if args.bits == 0 else args.bits,
+      group_size=args.group_size,
+      use_cuda_graph=not args.no_cuda_graph,
+      enable_audio=not args.no_audio,
+  )
+  engine.start()
+
+  app = create_app(engine)
+  logger.info("Open http://%s:%d in your browser (or WebView2).", args.host, args.port)
+  try:
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+  finally:
+    engine.stop()
+
+
+if __name__ == "__main__":
+  main()
