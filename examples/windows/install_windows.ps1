@@ -4,15 +4,30 @@
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "=== 1. Creating Python 3.12 venv ===" -ForegroundColor Cyan
+Write-Host "=== 1. Creating Python venv (3.12/3.13 required for Pascal sm_61 PyTorch) ===" -ForegroundColor Cyan
 if (-not (Test-Path ".venv")) {
-    python -m venv .venv
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        py -3.12 -m venv .venv 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            py -3.13 -m venv .venv 2>$null
+        }
+        if ($LASTEXITCODE -ne 0) {
+            python -m venv .venv
+        }
+    } else {
+        python -m venv .venv
+    }
 }
 & .venv\Scripts\Activate.ps1
+python --version
 
-Write-Host "=== 2. Installing PyTorch with CUDA 12.1 (supports Pascal sm_61 / Quadro P4000) ===" -ForegroundColor Cyan
+Write-Host "=== 2. Installing PyTorch 2.6.0 + CUDA 12.4 (last release with Pascal sm_61 / Quadro P4000 support) ===" -ForegroundColor Cyan
 pip install --upgrade pip wheel setuptools ninja
-pip install torch --index-url https://download.pytorch.org/whl/cu121
+pip install "torch==2.6.0" --index-url https://download.pytorch.org/whl/cu124
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Failed to install torch==2.6.0+cu124. Make sure Python is 64-bit 3.12 or 3.13 (not 3.14, since PyTorch 2.8+ dropped Pascal sm_61)."
+    exit 1
+}
 
 Write-Host "=== 3. Installing runtime dependencies (audio, MIDI, web UI server) ===" -ForegroundColor Cyan
 pip install numpy scipy safetensors einops soundfile sounddevice python-rtmidi fastapi uvicorn websockets sentencepiece huggingface_hub click
