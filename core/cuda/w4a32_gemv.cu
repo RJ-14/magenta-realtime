@@ -20,11 +20,10 @@ namespace cuda {
 namespace {
 
 constexpr int kWarpSize = 32;
-constexpr int kWarpsPerBlock = 8;
-constexpr int kThreadsPerBlock = kWarpSize * kWarpsPerBlock;  // 256
-// Pascal sm_61 has 48 KB shared memory per SM; 12288 floats = 48 KB max,
-// so keep shared-memory x cache <= 8192 floats (32 KB) to allow high occupancy.
-constexpr int kMaxSmemK = 8192;
+// 4 warps/block (128 threads) with ZERO shared memory gives maximum SM
+// occupancy on Pascal (sm_61 / Quadro P4000, 64 warps/SM).
+constexpr int kWarpsPerBlock = 4;
+constexpr int kThreadsPerBlock = kWarpSize * kWarpsPerBlock;
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
   #pragma unroll
@@ -34,7 +33,6 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
   return val;
 }
 
-/// Fast power-of-two log2 on host (returns -1 if not a power of two).
 inline int log2_pow2(int v) {
   if (v <= 0 || (v & (v - 1)) != 0) return -1;
   int s = 0;
@@ -42,11 +40,15 @@ inline int log2_pow2(int v) {
   return s;
 }
 
-/// Unpack 8 x 4-bit unsigned nibbles from one uint32_t and accumulate:
-///   dot_q += sum_{i=0..7} x_i * q_i
-///   sum_x += sum_{i=0..7} x_i
-/// Factoring scale & zero out of the 8-element inner loop cuts FP32 FMAs in
-/// half on Pascal (sm_61).
+/// Fast exact uint4/uint8 -> float32 conversion without slow I2F on Pascal.
+/// IEEE-754 float32 0x4B000000 = 2^23 = 8388608.0f; OR'ing an integer n in
+/// [0, 255] into the low mantissa bits gives exact (8388608.0f + n).
+__device__ __forceinline__ float u4_to_f32(uint32_t nibble) {
+  return __uint_as_float(0x4B000000u | nibble) - 8388608.0f;
+}
+
+/// Unpack 8 x 4-bit unsigned nibbles using dual accumulators (breaks FMA
+/// latency chains on Pascal) and zero I2F instructions.
 __device__ __forceinline__ void accum_8x4bit(
     uint32_t packed,
     const float4 x0,
@@ -54,30 +56,28 @@ __device__ __forceinline__ void accum_8x4bit(
     float scale,
     float zero,
     float& acc) {
-  float dot_q = 0.0f;
-  dot_q = fmaf(x0.x, static_cast<float>(packed & 0xFu), dot_q);
-  dot_q = fmaf(x0.y, static_cast<float>((packed >> 4) & 0xFu), dot_q);
-  dot_q = fmaf(x0.z, static_cast<float>((packed >> 8) & 0xFu), dot_q);
-  dot_q = fmaf(x0.w, static_cast<float>((packed >> 12) & 0xFu), dot_q);
-  dot_q = fmaf(x1.x, static_cast<float>((packed >> 16) & 0xFu), dot_q);
-  dot_q = fmaf(x1.y, static_cast<float>((packed >> 20) & 0xFu), dot_q);
-  dot_q = fmaf(x1.z, static_cast<float>((packed >> 24) & 0xFu), dot_q);
-  dot_q = fmaf(x1.w, static_cast<float>((packed >> 28) & 0xFu), dot_q);
+  float d0 = x0.x * u4_to_f32(packed & 0xFu);
+  float d1 = x0.y * u4_to_f32((packed >> 4) & 0xFu);
+  d0 = fmaf(x0.z, u4_to_f32((packed >> 8) & 0xFu), d0);
+  d1 = fmaf(x0.w, u4_to_f32((packed >> 12) & 0xFu), d1);
+  d0 = fmaf(x1.x, u4_to_f32((packed >> 16) & 0xFu), d0);
+  d1 = fmaf(x1.y, u4_to_f32((packed >> 20) & 0xFu), d1);
+  d0 = fmaf(x1.z, u4_to_f32((packed >> 24) & 0xFu), d0);
+  d1 = fmaf(x1.w, u4_to_f32((packed >> 28) & 0xFu), d1);
 
   const float sum_x =
       (x0.x + x0.y) + (x0.z + x0.w) + (x1.x + x1.y) + (x1.z + x1.w);
-  acc = fmaf(scale, dot_q, fmaf(zero, sum_x, acc));
+  acc = fmaf(scale, d0 + d1, fmaf(zero, sum_x, acc));
 }
 
-/// Optimized Pascal (sm_61) W4A32 GEMV kernel:
-/// - Cooperatively caches x[m, 0..K) in shared memory across 8 warps (eliminates
-///   8x redundant global reads of x).
-/// - Uses vectorized 128-bit (uint4 = 32 x 4-bit weights) coalesced loads from
-///   qweight whenever k_words is a multiple of 4 (true for all K multiple of 32).
-/// - Replaces 32-bit integer division by words_per_group with a 1-cycle bitshift.
-/// - Factors scale and zero outside the 8-nibble inner FMA loop.
-template <bool kUseSmem, bool kUseVec4>
-__global__ void w4a32_gemv_opt_kernel(
+/// High-bandwidth Pascal (sm_61) W4A32 GEMV kernel:
+/// - Zero shared memory & zero __syncthreads() -> full SM occupancy; x (12-32 KB)
+///   stays resident in GP104's 2 MB L2 + L1 read-only cache via __ldg().
+/// - 128-bit uint4 coalesced weight loads (32 x 4-bit weights per load).
+/// - Zero I2F instructions via IEEE-754 bit-OR conversion.
+/// - Dual FMA accumulators + 1-cycle bit-shift group indexing.
+template <bool kUseVec4>
+__global__ void w4a32_gemv_fast_kernel(
     const float* __restrict__ x,
     const uint32_t* __restrict__ qweight,
     const float* __restrict__ scales,
@@ -89,33 +89,17 @@ __global__ void w4a32_gemv_opt_kernel(
     int K,
     int group_shift,
     int words_per_group) {
-  extern __shared__ float s_x[];
-
-  const int m = blockIdx.y;
-  if (m >= M) return;
-
-  const float* x_row = x + static_cast<size_t>(m) * K;
-
-  if constexpr (kUseSmem) {
-    // Cooperative vectorized float4 load of x_row into shared memory.
-    const int k_vec4 = K >> 2;
-    const float4* x_v4 = reinterpret_cast<const float4*>(x_row);
-    float4* sx_v4 = reinterpret_cast<float4*>(s_x);
-    for (int i = threadIdx.x; i < k_vec4; i += kThreadsPerBlock) {
-      sx_v4[i] = x_v4[i];
-    }
-    __syncthreads();
-  }
-
   const int warp_id = threadIdx.x / kWarpSize;
   const int lane_id = threadIdx.x % kWarpSize;
   const int n = blockIdx.x * kWarpsPerBlock + warp_id;
-  if (n >= N) return;
+  const int m = blockIdx.y;
 
-  const float* x_src = kUseSmem ? s_x : x_row;
+  if (n >= N || m >= M) return;
+
   const int k_words = K >> 3;
-  const int num_groups = k_words >> group_shift;
+  const int num_groups = (group_shift >= 0) ? (k_words >> group_shift) : (k_words / words_per_group);
 
+  const float4* x_f4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * K);
   const uint32_t* w_row = qweight + static_cast<size_t>(n) * k_words;
   const float* s_row = scales + static_cast<size_t>(n) * num_groups;
   const float* z_row = zeros + static_cast<size_t>(n) * num_groups;
@@ -123,51 +107,45 @@ __global__ void w4a32_gemv_opt_kernel(
   float acc = 0.0f;
 
   if constexpr (kUseVec4) {
-    // Each lane loads 1 x uint4 = 4 uint32_t words = 32 x 4-bit weights (16 bytes).
-    // Since group_size >= 32 (words_per_group >= 4), all 4 words in a uint4
-    // belong to the EXACT same quantization group -> 1 scale + 1 zero load per 32 weights!
     const int k_u4 = k_words >> 2;
     const uint4* w_u4 = reinterpret_cast<const uint4*>(w_row);
-    const float4* x_f4 = reinterpret_cast<const float4*>(x_src);
     const int u4_group_shift = group_shift - 2;
 
     for (int idx = lane_id; idx < k_u4; idx += kWarpSize) {
-      const uint4 w4 = w_u4[idx];
+      const uint4 w4 = __ldg(w_u4 + idx);
       const int g = idx >> u4_group_shift;
-      const float scale = s_row[g];
-      const float zero = z_row[g];
+      const float scale = __ldg(s_row + g);
+      const float zero = __ldg(z_row + g);
 
-      const int f4_base = idx << 3;  // 32 floats = 8 x float4
-      accum_8x4bit(w4.x, x_f4[f4_base + 0], x_f4[f4_base + 1], scale, zero, acc);
-      accum_8x4bit(w4.y, x_f4[f4_base + 2], x_f4[f4_base + 3], scale, zero, acc);
-      accum_8x4bit(w4.z, x_f4[f4_base + 4], x_f4[f4_base + 5], scale, zero, acc);
-      accum_8x4bit(w4.w, x_f4[f4_base + 6], x_f4[f4_base + 7], scale, zero, acc);
+      const int f4_base = idx << 3;
+      accum_8x4bit(w4.x, __ldg(x_f4 + f4_base + 0), __ldg(x_f4 + f4_base + 1), scale, zero, acc);
+      accum_8x4bit(w4.y, __ldg(x_f4 + f4_base + 2), __ldg(x_f4 + f4_base + 3), scale, zero, acc);
+      accum_8x4bit(w4.z, __ldg(x_f4 + f4_base + 4), __ldg(x_f4 + f4_base + 5), scale, zero, acc);
+      accum_8x4bit(w4.w, __ldg(x_f4 + f4_base + 6), __ldg(x_f4 + f4_base + 7), scale, zero, acc);
     }
   } else {
-    const float4* x_f4 = reinterpret_cast<const float4*>(x_src);
     for (int w_idx = lane_id; w_idx < k_words; w_idx += kWarpSize) {
-      const uint32_t packed = w_row[w_idx];
+      const uint32_t packed = __ldg(w_row + w_idx);
       const int g = (group_shift >= 0) ? (w_idx >> group_shift) : (w_idx / words_per_group);
-      const float scale = s_row[g];
-      const float zero = z_row[g];
+      const float scale = __ldg(s_row + g);
+      const float zero = __ldg(z_row + g);
       const int f4_base = w_idx << 1;
-      accum_8x4bit(packed, x_f4[f4_base], x_f4[f4_base + 1], scale, zero, acc);
+      accum_8x4bit(packed, __ldg(x_f4 + f4_base), __ldg(x_f4 + f4_base + 1), scale, zero, acc);
     }
   }
 
   acc = warp_reduce_sum(acc);
   if (lane_id == 0) {
     if (bias != nullptr) {
-      acc += bias[n];
+      acc += __ldg(bias + n);
     }
     y[static_cast<size_t>(m) * N + n] = acc;
   }
 }
 
-/// Optimized Pascal (sm_61) W8A32 GEMV kernel with shared-memory x cache,
-/// bit-shift group indexing, and factored scale/zero accumulation.
-template <bool kUseSmem>
-__global__ void w8a32_gemv_opt_kernel(
+/// High-bandwidth Pascal (sm_61) W8A32 GEMV kernel (zero shared memory, __ldg,
+/// zero I2F via IEEE-754 bit-OR).
+__global__ void w8a32_gemv_fast_kernel(
     const float* __restrict__ x,
     const uint32_t* __restrict__ qweight,
     const float* __restrict__ scales,
@@ -179,58 +157,42 @@ __global__ void w8a32_gemv_opt_kernel(
     int K,
     int group_shift,
     int words_per_group) {
-  extern __shared__ float s_x[];
-
-  const int m = blockIdx.y;
-  if (m >= M) return;
-
-  const float* x_row = x + static_cast<size_t>(m) * K;
-  if constexpr (kUseSmem) {
-    const int k_vec4 = K >> 2;
-    const float4* x_v4 = reinterpret_cast<const float4*>(x_row);
-    float4* sx_v4 = reinterpret_cast<float4*>(s_x);
-    for (int i = threadIdx.x; i < k_vec4; i += kThreadsPerBlock) {
-      sx_v4[i] = x_v4[i];
-    }
-    __syncthreads();
-  }
-
   const int warp_id = threadIdx.x / kWarpSize;
   const int lane_id = threadIdx.x % kWarpSize;
   const int n = blockIdx.x * kWarpsPerBlock + warp_id;
-  if (n >= N) return;
+  const int m = blockIdx.y;
 
-  const float* x_src = kUseSmem ? s_x : x_row;
+  if (n >= N || m >= M) return;
+
   const int k_words = K >> 2;
   const int num_groups = K / (words_per_group << 2);
 
+  const float4* x_f4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * K);
   const uint32_t* w_row = qweight + static_cast<size_t>(n) * k_words;
   const float* s_row = scales + static_cast<size_t>(n) * num_groups;
   const float* z_row = zeros + static_cast<size_t>(n) * num_groups;
-  const float4* x_f4 = reinterpret_cast<const float4*>(x_src);
 
   float acc = 0.0f;
 
   for (int w_idx = lane_id; w_idx < k_words; w_idx += kWarpSize) {
-    const uint32_t packed = w_row[w_idx];
+    const uint32_t packed = __ldg(w_row + w_idx);
     const int g = (group_shift >= 0) ? (w_idx >> group_shift) : (w_idx / words_per_group);
-    const float scale = s_row[g];
-    const float zero = z_row[g];
-    const float4 xv = x_f4[w_idx];
+    const float scale = __ldg(s_row + g);
+    const float zero = __ldg(z_row + g);
+    const float4 xv = __ldg(x_f4 + w_idx);
 
-    float dot_q = 0.0f;
-    dot_q = fmaf(xv.x, static_cast<float>(packed & 0xFFu), dot_q);
-    dot_q = fmaf(xv.y, static_cast<float>((packed >> 8) & 0xFFu), dot_q);
-    dot_q = fmaf(xv.z, static_cast<float>((packed >> 16) & 0xFFu), dot_q);
-    dot_q = fmaf(xv.w, static_cast<float>((packed >> 24) & 0xFFu), dot_q);
+    float d0 = xv.x * u4_to_f32(packed & 0xFFu);
+    float d1 = xv.y * u4_to_f32((packed >> 8) & 0xFFu);
+    d0 = fmaf(xv.z, u4_to_f32((packed >> 16) & 0xFFu), d0);
+    d1 = fmaf(xv.w, u4_to_f32((packed >> 24) & 0xFFu), d1);
     const float sum_x = (xv.x + xv.y) + (xv.z + xv.w);
-    acc = fmaf(scale, dot_q, fmaf(zero, sum_x, acc));
+    acc = fmaf(scale, d0 + d1, fmaf(zero, sum_x, acc));
   }
 
   acc = warp_reduce_sum(acc);
   if (lane_id == 0) {
     if (bias != nullptr) {
-      acc += bias[n];
+      acc += __ldg(bias + n);
     }
     y[static_cast<size_t>(m) * N + n] = acc;
   }
@@ -256,22 +218,13 @@ void launch_w4a32_gemv(
   const int words_per_group = group_size >> 3;
   const int group_shift = log2_pow2(words_per_group);
   const int k_words = K >> 3;
-  const bool can_smem = (K <= kMaxSmemK) && ((K & 3) == 0);
-  // uint4 path requires group_size >= 32 (words_per_group >= 4, power of 2) and K % 32 == 0.
   const bool can_vec4 = (group_shift >= 2) && ((k_words & 3) == 0);
-  const size_t smem_bytes = can_smem ? static_cast<size_t>(K) * sizeof(float) : 0;
 
-  if (can_smem && can_vec4) {
-    w4a32_gemv_opt_kernel<true, true><<<grid, block, smem_bytes, stream>>>(
-        x, qweight, scales, zeros, bias, y, M, N, K, group_shift, words_per_group);
-  } else if (can_smem) {
-    w4a32_gemv_opt_kernel<true, false><<<grid, block, smem_bytes, stream>>>(
-        x, qweight, scales, zeros, bias, y, M, N, K, group_shift, words_per_group);
-  } else if (can_vec4) {
-    w4a32_gemv_opt_kernel<false, true><<<grid, block, 0, stream>>>(
+  if (can_vec4) {
+    w4a32_gemv_fast_kernel<true><<<grid, block, 0, stream>>>(
         x, qweight, scales, zeros, bias, y, M, N, K, group_shift, words_per_group);
   } else {
-    w4a32_gemv_opt_kernel<false, false><<<grid, block, 0, stream>>>(
+    w4a32_gemv_fast_kernel<false><<<grid, block, 0, stream>>>(
         x, qweight, scales, zeros, bias, y, M, N, K, group_shift, words_per_group);
   }
 }
@@ -293,16 +246,9 @@ void launch_w8a32_gemv(
 
   const int words_per_group = group_size >> 2;
   const int group_shift = log2_pow2(words_per_group);
-  const bool can_smem = (K <= kMaxSmemK) && ((K & 3) == 0);
-  const size_t smem_bytes = can_smem ? static_cast<size_t>(K) * sizeof(float) : 0;
 
-  if (can_smem) {
-    w8a32_gemv_opt_kernel<true><<<grid, block, smem_bytes, stream>>>(
-        x, qweight, scales, zeros, bias, y, M, N, K, group_shift, words_per_group);
-  } else {
-    w8a32_gemv_opt_kernel<false><<<grid, block, 0, stream>>>(
-        x, qweight, scales, zeros, bias, y, M, N, K, group_shift, words_per_group);
-  }
+  w8a32_gemv_fast_kernel<<<grid, block, 0, stream>>>(
+      x, qweight, scales, zeros, bias, y, M, N, K, group_shift, words_per_group);
 }
 
 }  // namespace cuda
