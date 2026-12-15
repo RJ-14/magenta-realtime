@@ -40,7 +40,7 @@ namespace windows {
 
 inline constexpr std::size_t kSampleRate = 48000;
 inline constexpr std::size_t kFrameSamples = 1920;  // 40 ms @ 48 kHz (25 Hz)
-inline constexpr std::size_t kRingCapacity = kFrameSamples * 16;
+inline constexpr std::size_t kRingCapacity = magentart::core::RingBuffer::kCapacity;
 inline constexpr std::size_t kMrt2CondChannels = 144;
 
 struct RunnerMetrics {
@@ -102,8 +102,8 @@ class CudaRealtimeRunner {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 
-  magentart::core::RingBuffer<float> ring_l_{kRingCapacity};
-  magentart::core::RingBuffer<float> ring_r_{kRingCapacity};
+  magentart::core::RingBuffer ring_l_;
+  magentart::core::RingBuffer ring_r_;
   magentart::core::MidiNoteTracker midi_tracker_;
 
   std::string model_name_ = "dry-run";

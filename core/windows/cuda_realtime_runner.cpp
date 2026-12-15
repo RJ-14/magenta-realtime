@@ -140,7 +140,10 @@ struct CudaRealtimeRunner::Impl {
   double test_phase = 0.0;
 };
 
-CudaRealtimeRunner::CudaRealtimeRunner() : impl_(std::make_unique<Impl>()) {}
+CudaRealtimeRunner::CudaRealtimeRunner() : impl_(std::make_unique<Impl>()) {
+  ring_l_.set_virtual_capacity(kRingCapacity);
+  ring_r_.set_virtual_capacity(kRingCapacity);
+}
 
 CudaRealtimeRunner::~CudaRealtimeRunner() { stop(); }
 
@@ -228,15 +231,15 @@ void CudaRealtimeRunner::stop() {
 void CudaRealtimeRunner::set_playing(bool playing) {
   playing_.store(playing, std::memory_order_relaxed);
   if (!playing) {
-    ring_l_.clear();
-    ring_r_.clear();
+    ring_l_.drain();
+    ring_r_.drain();
   }
 }
 
 void CudaRealtimeRunner::reset_model() {
   reset_requested_.store(true, std::memory_order_relaxed);
-  ring_l_.clear();
-  ring_r_.clear();
+  ring_l_.drain();
+  ring_r_.drain();
 }
 
 void CudaRealtimeRunner::set_musiccoca_tokens(const std::array<int, 12>& tokens) {
@@ -334,17 +337,14 @@ void CudaRealtimeRunner::read_audio_interleaved(float* out_interleaved,
   std::size_t done = 0;
   while (done < num_frames) {
     const std::size_t chunk = std::min<std::size_t>(num_frames - done, 2048);
-    const std::size_t got_l = ring_l_.read(tmp_l, chunk);
-    const std::size_t got_r = ring_r_.read(tmp_r, chunk);
-    const std::size_t got = std::min(got_l, got_r);
-    if (got < chunk) {
+    const bool ok_l = ring_l_.read(tmp_l, chunk);
+    const bool ok_r = ring_r_.read(tmp_r, chunk);
+    if (!ok_l || !ok_r) {
       dropped_frames_.fetch_add(1, std::memory_order_relaxed);
     }
     for (std::size_t i = 0; i < chunk; ++i) {
-      const float l = (i < got) ? std::clamp(tmp_l[i] * gain, -1.0f, 1.0f) : 0.0f;
-      const float r = (i < got) ? std::clamp(tmp_r[i] * gain, -1.0f, 1.0f) : 0.0f;
-      out_interleaved[(done + i) * 2 + 0] = l;
-      out_interleaved[(done + i) * 2 + 1] = r;
+      out_interleaved[(done + i) * 2 + 0] = std::clamp(tmp_l[i] * gain, -1.0f, 1.0f);
+      out_interleaved[(done + i) * 2 + 1] = std::clamp(tmp_r[i] * gain, -1.0f, 1.0f);
     }
     done += chunk;
   }
@@ -389,7 +389,7 @@ RunnerMetrics CudaRealtimeRunner::get_metrics() const {
   m.generation_rtf = m.frame_ms / 40.0f;
   m.left_level = left_level_.load(std::memory_order_relaxed);
   m.right_level = right_level_.load(std::memory_order_relaxed);
-  m.buffer_avail = ring_l_.available_read();
+  m.buffer_avail = ring_l_.available();
   m.buffer_cap = kRingCapacity;
   m.dropped_frames = dropped_frames_.load(std::memory_order_relaxed);
   return m;
@@ -456,7 +456,7 @@ void CudaRealtimeRunner::inference_loop() {
   std::vector<float> buf_l(kFrameSamples, 0.0f);
   std::vector<float> buf_r(kFrameSamples, 0.0f);
   int32_t cond[kMrt2CondChannels];
-  const std::size_t target_fill = kFrameSamples * 4;
+  const std::size_t target_fill = kFrameSamples * 3;
 
   while (running_.load(std::memory_order_relaxed)) {
     if (reset_requested_.exchange(false, std::memory_order_relaxed)) {
@@ -469,7 +469,7 @@ void CudaRealtimeRunner::inference_loop() {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
       continue;
     }
-    if (ring_l_.available_read() >= target_fill) {
+    if (ring_l_.available() >= target_fill || ring_l_.free_space() < kFrameSamples) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
       continue;
     }
