@@ -66,7 +66,7 @@ SAMPLE_RATE = 48_000
 FRAME_SAMPLES = 1920  # 40 ms @ 48 kHz (25 Hz)
 NUM_CHANNELS = 2
 MUSICCOCA_RVQ_LEVELS = 12
-MUSICCOCA_MASKED_TAIL_LEVELS = 6
+MUSICCOCA_MASKED_TAIL_LEVELS = 0
 DEFAULT_PIANO_MUSICCOCA_TOKENS = (
     325, 98, 979, 657, 802, 453, 475, 622, 729, 934, 567, 782
 )
@@ -87,9 +87,9 @@ def build_mrt2_conditioning_frame(
     musiccoca_tokens: list[int] | np.ndarray,
     pianoroll_tokens: list[int] | np.ndarray | None = None,
     drum_token: int = -1,
-    cfg_musiccoca: float = 1.6,
-    cfg_notes: float = 2.4,
-    cfg_drums: float = 4.0,
+    cfg_musiccoca: float = 3.0,
+    cfg_notes: float = 0.1,
+    cfg_drums: float = 1.0,
     mask_tail_levels: int = MUSICCOCA_MASKED_TAIL_LEVELS,
 ) -> np.ndarray:
   """Builds the 144-channel int32 conditioning vector for a single MRT2 frame.
@@ -455,7 +455,7 @@ class WindowsMusicCoCaWrapper:
       text = p["text"].strip()
       w = float(p.get("weight", 1.0))
       if text not in self._cache:
-        self._cache[text] = self._backend.embed(text)
+        self._cache[text] = self._backend.embed(text, use_mapper=True)
       embs.append(self._cache[text])
       weights.append(w)
 
@@ -477,11 +477,11 @@ class WindowsMusicCoCaWrapper:
 
 @dataclasses.dataclass
 class EngineParams:
-  temperature: float = 1.1
-  top_k: int = 50
-  cfg_musiccoca: float = 1.6
-  cfg_notes: float = 2.4
-  cfg_drums: float = 4.0
+  temperature: float = 1.3
+  top_k: int = 40
+  cfg_musiccoca: float = 3.0
+  cfg_notes: float = 0.1
+  cfg_drums: float = 1.0
   volume_db: float = 0.0
   mute: bool = False
   drumless: bool = False

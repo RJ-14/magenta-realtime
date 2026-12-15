@@ -326,8 +326,7 @@ void CudaRealtimeRunner::build_conditioning(int32_t* out_144, bool& any_note,
     std::lock_guard<std::mutex> lock(mc_mutex_);
     mc = musiccoca_tokens_;
   }
-  for (int i = 0; i < 6; ++i) out_144[i] = mc[i] + 7;
-  for (int i = 6; i < 12; ++i) out_144[i] = 6;  // masked tail
+  for (int i = 0; i < 12; ++i) out_144[i] = mc[i] + 7;
 
   any_note = false;
   active_pitch = 60;

@@ -142,12 +142,12 @@ class CudaRealtimeRunner {
   std::atomic<bool> playing_{false};
   std::atomic<bool> reset_requested_{false};
 
-  // Atomic MRT2/MRT3 parameters
-  std::atomic<float> temperature_{1.1f};
-  std::atomic<int> top_k_{50};
-  std::atomic<float> cfg_musiccoca_{1.6f};
-  std::atomic<float> cfg_notes_{2.4f};
-  std::atomic<float> cfg_drums_{4.0f};
+  // Atomic MRT2/MRT3 parameters (matching official MRT2 defaults)
+  std::atomic<float> temperature_{1.3f};
+  std::atomic<int> top_k_{40};
+  std::atomic<float> cfg_musiccoca_{3.0f};
+  std::atomic<float> cfg_notes_{0.1f};
+  std::atomic<float> cfg_drums_{1.0f};
   std::atomic<float> cfg_audio_{0.6f};
   std::atomic<float> cfg_role_{3.6f};
   std::atomic<float> volume_db_{0.0f};
