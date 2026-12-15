@@ -137,10 +137,59 @@ torch::Tensor w8a32_linear(
   return y_2d.view(orig_shape);
 }
 
+torch::Tensor rmsnorm(torch::Tensor x, torch::Tensor scale, double eps) {
+  TORCH_CHECK(x.is_cuda() && scale.is_cuda(), "rmsnorm inputs must be CUDA");
+  TORCH_CHECK(x.scalar_type() == torch::kFloat32, "x must be float32");
+  auto orig_shape = x.sizes().vec();
+  int64_t D = orig_shape.back();
+  int64_t M = x.numel() / D;
+  auto x_c = x.contiguous();
+  auto sc_c = scale.contiguous();
+  auto y = torch::empty_like(x_c);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index());
+  magentart::cuda::launch_rmsnorm(
+      x_c.data_ptr<float>(),
+      sc_c.data_ptr<float>(),
+      y.data_ptr<float>(),
+      static_cast<int>(M),
+      static_cast<int>(D),
+      static_cast<float>(eps),
+      stream);
+  return y.view(orig_shape);
+}
+
+void kv_cache_update(
+    torch::Tensor k_cache,
+    torch::Tensor v_cache,
+    torch::Tensor mask_cache,
+    torch::Tensor pos,
+    torch::Tensor k_new,
+    torch::Tensor v_new) {
+  TORCH_CHECK(k_cache.is_cuda(), "k_cache must be CUDA");
+  TORCH_CHECK(k_cache.is_contiguous() && v_cache.is_contiguous(), "caches must be contiguous");
+  auto kn = k_new.contiguous();
+  auto vn = v_new.contiguous();
+  const int B = static_cast<int>(k_cache.size(0));
+  const int H = static_cast<int>(k_cache.size(1));
+  const int C = static_cast<int>(k_cache.size(2));
+  const int D_h = static_cast<int>(k_cache.size(3));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(k_cache.device().index());
+  magentart::cuda::launch_kv_cache_update(
+      k_cache.data_ptr<float>(),
+      v_cache.data_ptr<float>(),
+      mask_cache.data_ptr<bool>(),
+      pos.data_ptr<int64_t>(),
+      kn.data_ptr<float>(),
+      vn.data_ptr<float>(),
+      B, H, C, D_h, stream);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.doc() = "Magenta RealTime Pascal-friendly W4A32/W8A32 CUDA kernels";
+  m.doc() = "Magenta RealTime Pascal-friendly W4A32/W8A32 + fused CUDA kernels";
   m.def("w4a32_linear", &w4a32_linear, "W4A32 quantized linear (CUDA)");
   m.def("w8a32_linear", &w8a32_linear, "W8A32 quantized linear (CUDA)");
+  m.def("rmsnorm", &rmsnorm, "Fused RMSNorm (CUDA)");
+  m.def("kv_cache_update", &kv_cache_update, "Fused circular KV-cache update (CUDA)");
 }

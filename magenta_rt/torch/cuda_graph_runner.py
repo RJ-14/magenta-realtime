@@ -55,6 +55,8 @@ class CUDAGraphFrameRunner:
     self.batch_size = batch_size
     self.device = torch.device(device)
     self.use_cuda_graph = use_cuda_graph and self.device.type == "cuda"
+    if self.device.type == "cuda":
+      torch.backends.cudnn.benchmark = True
 
     # Static input buffers
     num_in_ch = depthformer.config.input_num_channels

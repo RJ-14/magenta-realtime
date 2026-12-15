@@ -30,6 +30,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+  import magenta_rt_cuda as _cuda_ops
+except ImportError:
+  _cuda_ops = None
+
 
 # 1.0 / softplus(0.0) = 1.0 / ln(2) — matches sequence_layers.jax.attention.common
 _R_SOFTPLUS_0 = 1.442695041
@@ -44,6 +49,13 @@ class RMSNorm(nn.Module):
     self.scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
+    if (
+        _cuda_ops is not None
+        and hasattr(_cuda_ops, "rmsnorm")
+        and x.is_cuda
+        and x.dtype == torch.float32
+    ):
+      return _cuda_ops.rmsnorm(x, self.scale, self.eps)
     orig_dtype = x.dtype
     x_f32 = x.to(torch.float32)
     rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
@@ -251,13 +263,14 @@ class StreamingAttentionResidual(nn.Module):
       dtype: torch.dtype = torch.float32,
   ) -> KVCache:
     capacity = self.max_past_horizon + 1
+    # Store directly in [B, H, C, D_h] layout so attention uses zero-permute matmul!
     return KVCache(
         k=torch.zeros(
-            batch_size, capacity, self.num_heads, self.dim_per_head,
+            batch_size, self.num_heads, capacity, self.dim_per_head,
             device=device, dtype=dtype,
         ),
         v=torch.zeros(
-            batch_size, capacity, self.num_heads, self.dim_per_head,
+            batch_size, self.num_heads, capacity, self.dim_per_head,
             device=device, dtype=dtype,
         ),
         mask=torch.zeros(batch_size, capacity, device=device, dtype=torch.bool),
@@ -265,6 +278,7 @@ class StreamingAttentionResidual(nn.Module):
     )
 
   def _scale_queries(self, q: torch.Tensor) -> torch.Tensor:
+    # q: [B, H, 1, D_h]
     inv_sqrt = 1.0 / math.sqrt(self.dim_per_head)
     if self.per_dim_scale is not None:
       scale = (_R_SOFTPLUS_0 * inv_sqrt) * F.softplus(self.per_dim_scale.to(torch.float32))
@@ -280,8 +294,8 @@ class StreamingAttentionResidual(nn.Module):
   ) -> tuple[torch.Tensor, KVCache]:
     """Single-frame streaming step: ``x`` is ``[B, 1, D]``.
 
-    Uses an in-place circular ring buffer of size ``max_past_horizon + 1``
-    so zero full-cache copies or allocations occur per frame (CUDA-Graph safe).
+    Uses [B, H, C, D_h] circular ring buffer + fused CUDA update + direct
+    ``torch.matmul`` (zero einsum, zero permute, CUDA-Graph safe).
     """
     B, T, _ = x.shape
     assert T == 1, f"Streaming step expects T=1, got T={T}"
@@ -290,47 +304,56 @@ class StreamingAttentionResidual(nn.Module):
     kv_in = source if self.is_cross_attention else h
     assert kv_in is not None
 
-    q = self.q_proj(h).view(B, 1, self.num_heads, self.dim_per_head)
-    k_new = self.k_proj(kv_in).view(B, 1, self.num_heads, self.dim_per_head)
-    v_new = self.v_proj(kv_in).view(B, 1, self.num_heads, self.dim_per_head)
+    # Directly view [B, 1, H*D_h] -> [B, H, 1, D_h] (zero transpose/permute for T=1!)
+    q = self.q_proj(h).view(B, self.num_heads, 1, self.dim_per_head)
+    k_new = self.k_proj(kv_in).view(B, self.num_heads, 1, self.dim_per_head)
+    v_new = self.v_proj(kv_in).view(B, self.num_heads, 1, self.dim_per_head)
 
     if self.use_rope:
-      q = _apply_rope_step(q, cache.pos)
-      k_new = _apply_rope_step(k_new, cache.pos)
+      # _apply_rope_step expects [B, T, H, D_h]; for T=1, view is zero-copy!
+      q = _apply_rope_step(q.view(B, 1, self.num_heads, self.dim_per_head), cache.pos).view(
+          B, self.num_heads, 1, self.dim_per_head
+      )
+      k_new = _apply_rope_step(k_new.view(B, 1, self.num_heads, self.dim_per_head), cache.pos).view(
+          B, self.num_heads, 1, self.dim_per_head
+      )
 
     capacity = self.max_past_horizon + 1
-    write_idx = torch.remainder(cache.pos, capacity)  # [1] int64
-    new_valid = torch.ones((B, 1), device=x.device, dtype=torch.bool)
+    write_idx = torch.remainder(cache.pos, capacity) if (self.dad_rate is not None and self.dad_rate > 0.0) else None
 
-    cache.k.index_copy_(1, write_idx, k_new)
-    cache.v.index_copy_(1, write_idx, v_new)
-    cache.mask.index_copy_(1, write_idx, new_valid)
-    cache.pos.add_(1)
+    if (
+        _cuda_ops is not None
+        and hasattr(_cuda_ops, "kv_cache_update")
+        and cache.k.is_cuda
+        and cache.k.dtype == torch.float32
+    ):
+      _cuda_ops.kv_cache_update(cache.k, cache.v, cache.mask, cache.pos, k_new, v_new)
+    else:
+      slot = torch.remainder(cache.pos, capacity)
+      new_valid = torch.ones((B, 1), device=x.device, dtype=torch.bool)
+      cache.k.index_copy_(2, slot, k_new)
+      cache.v.index_copy_(2, slot, v_new)
+      cache.mask.index_copy_(1, slot, new_valid)
+      cache.pos.add_(1)
 
-    k_full = cache.k
-    v_full = cache.v
-    mask_full = cache.mask
+    # Direct batched matmul: [B, H, 1, D_h] @ [B, H, D_h, C] -> [B, H, 1, C]
+    q_scaled = self._scale_queries(q).to(torch.float32)
+    k_f32 = cache.k.to(torch.float32)
+    v_f32 = cache.v.to(torch.float32)
 
-    # Scale queries and compute attention logits in float32 for precision.
-    q_scaled = self._scale_queries(q).to(torch.float32)  # [B, 1, H, D_h]
-    k_f32 = k_full.to(torch.float32)                     # [B, K, H, D_h]
-    v_f32 = v_full.to(torch.float32)                     # [B, K, H, D_h]
-
-    # [B, H, 1, K]
-    logits = torch.einsum("bqhd,bkhd->bhqk", q_scaled, k_f32)
+    logits = torch.matmul(q_scaled, k_f32.transpose(-2, -1))
 
     if self.logits_soft_cap is not None:
       logits = torch.tanh(logits / self.logits_soft_cap) * self.logits_soft_cap
 
-    # Mask invalid cache slots.
     neg_inf = torch.finfo(torch.float32).min * 0.5
-    logits = logits.masked_fill(~mask_full.view(B, 1, 1, -1), neg_inf)
+    logits = logits.masked_fill(~cache.mask.view(B, 1, 1, capacity), neg_inf)
 
-    # Optional attention sinks.
+    # Optional attention sinks (zero einsum: transpose sink_k to [1, H, D_h, S]).
     if self.num_sink_embeddings > 0:
-      sink_k = self.sink_key_embeddings.to(torch.float32)  # [S, H, D_h]
-      sink_v = self.sink_value_embeddings.to(torch.float32)
-      sink_logits = torch.einsum("bqhd,shd->bhqs", q_scaled, sink_k)
+      sink_k_t = self.sink_key_embeddings.to(torch.float32).permute(1, 2, 0).unsqueeze(0)  # [1, H, D_h, S]
+      sink_v = self.sink_value_embeddings.to(torch.float32).permute(1, 0, 2).unsqueeze(0)  # [1, H, S, D_h]
+      sink_logits = torch.matmul(q_scaled, sink_k_t)  # [B, H, 1, S]
       logits_all = torch.cat([sink_logits, logits], dim=-1)
       probs_all = F.softmax(logits_all, dim=-1)
       probs_sink = probs_all[..., : self.num_sink_embeddings]
@@ -345,7 +368,6 @@ class StreamingAttentionResidual(nn.Module):
       probs_sink = None
       probs = F.softmax(logits, dim=-1)
 
-    # Optional distance-aware eval weighting (used by MRT3 A2A temporal decoder).
     if self.dad_rate is not None and self.dad_rate > 0.0:
       alpha = dropout_alpha if dropout_alpha is not None else self.dad_alpha
       if alpha is not None:
@@ -358,11 +380,12 @@ class StreamingAttentionResidual(nn.Module):
         keep_prob = 1.0 - torch.clamp(self.dad_rate - (alpha_t ** dist), min=0.0)
         probs = probs * keep_prob
 
-    # Context vector: [B, 1, H, D_h]
-    ctx = torch.einsum("bhqk,bkhd->bqhd", probs, v_f32)
+    # Context vector: [B, H, 1, C] @ [B, H, C, D_h] -> [B, H, 1, D_h]
+    ctx = torch.matmul(probs, v_f32)
     if probs_sink is not None:
-      ctx = ctx + torch.einsum("bhqs,shd->bqhd", probs_sink, sink_v)
+      ctx = ctx + torch.matmul(probs_sink, sink_v)
 
+    # For T=1, [B, H, 1, D_h] reshaped to [B, 1, H*D_h] is zero-copy!
     ctx_flat = ctx.reshape(B, 1, self.num_heads * self.dim_per_head).to(x.dtype)
     out = self.out_proj(ctx_flat)
     out = self.post_norm(out)

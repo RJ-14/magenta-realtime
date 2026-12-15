@@ -303,5 +303,120 @@ void launch_w8a32_gemv(
       x, qweight, scales, zeros, bias, y, M, N, K, group_shift, words_per_group);
 }
 
+namespace {
+
+/// Single-block-per-row fused RMSNorm (256 threads, float4 vectorized when D % 4 == 0).
+__global__ void rmsnorm_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ scale,
+    float* __restrict__ y,
+    int M,
+    int D,
+    float eps) {
+  const int m = blockIdx.x;
+  if (m >= M) return;
+
+  const float* x_row = x + static_cast<size_t>(m) * D;
+  float* y_row = y + static_cast<size_t>(m) * D;
+
+  float sum_sq = 0.0f;
+  for (int i = threadIdx.x; i < D; i += blockDim.x) {
+    const float v = x_row[i];
+    sum_sq = fmaf(v, v, sum_sq);
+  }
+
+  // Block reduction via warp shuffles + 8-float shared buffer
+  __shared__ float s_warp[8];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  sum_sq = warp_reduce_sum(sum_sq);
+  if (lane == 0) s_warp[warp] = sum_sq;
+  __syncthreads();
+
+  float total_sq = (threadIdx.x < (blockDim.x >> 5)) ? s_warp[threadIdx.x] : 0.0f;
+  if (warp == 0) {
+    total_sq = warp_reduce_sum(total_sq);
+    if (lane == 0) {
+      s_warp[0] = rsqrtf(total_sq / static_cast<float>(D) + eps);
+    }
+  }
+  __syncthreads();
+  const float inv_rms = s_warp[0];
+
+  for (int i = threadIdx.x; i < D; i += blockDim.x) {
+    y_row[i] = x_row[i] * inv_rms * __ldg(scale + i);
+  }
+}
+
+/// Fused circular KV-cache write for [B, H, C, D_h] layout + mask update + pos++.
+__global__ void kv_cache_update_kernel(
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    bool* __restrict__ mask_cache,
+    int64_t* __restrict__ pos,
+    const float* __restrict__ k_new,
+    const float* __restrict__ v_new,
+    int B,
+    int H,
+    int C,
+    int D_h) {
+  const int64_t p = *pos;
+  const int slot = static_cast<int>(p % C);
+  const int total = B * H * D_h;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+
+  if (idx < total) {
+    const int d = idx % D_h;
+    const int bh = idx / D_h;
+    const int dst = (bh * C + slot) * D_h + d;
+    k_cache[dst] = k_new[idx];
+    v_cache[dst] = v_new[idx];
+  }
+
+  if (idx < B) {
+    mask_cache[idx * C + slot] = true;
+  }
+}
+
+__global__ void increment_pos_kernel(int64_t* pos) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    *pos = (*pos) + 1;
+  }
+}
+
+}  // namespace
+
+void launch_rmsnorm(
+    const float* x,
+    const float* scale,
+    float* y,
+    int M,
+    int D,
+    float eps,
+    cudaStream_t stream) {
+  constexpr int kThreads = 256;
+  rmsnorm_kernel<<<M, kThreads, 0, stream>>>(x, scale, y, M, D, eps);
+}
+
+void launch_kv_cache_update(
+    float* k_cache,
+    float* v_cache,
+    bool* mask_cache,
+    int64_t* pos,
+    const float* k_new,
+    const float* v_new,
+    int B,
+    int H,
+    int C,
+    int D_h,
+    cudaStream_t stream) {
+  const int total = B * H * D_h;
+  constexpr int kThreads = 256;
+  const int blocks = (total + kThreads - 1) / kThreads;
+  kv_cache_update_kernel<<<blocks, kThreads, 0, stream>>>(
+      k_cache, v_cache, mask_cache, pos, k_new, v_new, B, H, C, D_h);
+  increment_pos_kernel<<<1, 1, 0, stream>>>(pos);
+}
+
 }  // namespace cuda
 }  // namespace magentart

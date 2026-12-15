@@ -72,5 +72,31 @@ void launch_w8a32_gemv(
     int group_size,
     cudaStream_t stream = nullptr);
 
+/// Fused single-pass RMSNorm: y[m, d] = x[m, d] * rsqrt(mean(x[m]^2) + eps) * scale[d].
+void launch_rmsnorm(
+    const float* x,
+    const float* scale,
+    float* y,
+    int M,
+    int D,
+    float eps,
+    cudaStream_t stream = nullptr);
+
+/// Fused circular KV-cache update for [B, H, C, D_h] caches.
+/// Writes k_new/v_new [B, H, 1, D_h] into slot (pos % C), sets mask[b, slot] = true,
+/// and increments *pos in-place (100% CUDA-Graph safe, replaces 3x index_copy_ + add_).
+void launch_kv_cache_update(
+    float* k_cache,
+    float* v_cache,
+    bool* mask_cache,
+    int64_t* pos,
+    const float* k_new,
+    const float* v_new,
+    int B,
+    int H,
+    int C,
+    int D_h,
+    cudaStream_t stream = nullptr);
+
 }  // namespace cuda
 }  // namespace magentart
