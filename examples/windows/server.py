@@ -204,6 +204,21 @@ def _handle_ui_message(engine: TorchRealtimeEngine, msg: dict[str, Any]) -> dict
     name = msg.get("name") or msg.get("value")
     if name:
       engine.download_model_async(str(name))
+  elif mtype == "initResources":
+    name = msg.get("modelName") or msg.get("name") or "mrt2_small"
+    engine.download_model_async(str(name))
+  elif mtype == "selectDownloadFolder":
+    import os
+    import subprocess
+    from magenta_rt.torch.download import get_download_root
+    root = get_download_root()
+    root.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+      os.startfile(str(root))
+    elif sys.platform == "darwin":
+      subprocess.Popen(["open", str(root)])
+    else:
+      subprocess.Popen(["xdg-open", str(root)])
   elif mtype == "selectModel":
     name = msg.get("name") or msg.get("value")
     if name:

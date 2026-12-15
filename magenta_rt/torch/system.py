@@ -726,7 +726,7 @@ class TorchRealtimeEngine:
         "modelName": self.model_name,
         "textPrompts": prompts,
         "localModels": local_models,
-        "availableModels": ["mrt2_small", "mrt2_base"],
+        "remoteModels": ["mrt2_small", "mrt2_base"],
         "downloadProgress": getattr(self, "_download_progress", None),
         "downloadPath": str(get_download_root()),
         "activeNotes": self.midi_tracker.active_notes(),

@@ -505,11 +505,38 @@ RunnerMetrics CudaRealtimeRunner::get_metrics() const {
 std::string CudaRealtimeRunner::get_ui_state_json() const {
   const auto m = get_metrics();
   std::ostringstream os;
+
+  // Resolve default Magenta home path for downloadPath
+  std::filesystem::path dl_root = "exports";
+  if (const char* up = std::getenv("USERPROFILE")) {
+    dl_root = std::filesystem::path(up) / "Documents" / "Magenta" / "magenta-rt-v3";
+  }
+  std::string dl_str = dl_root.generic_string();
+
+  // Escape backslashes in model_name_ for valid JSON
+  std::string safe_model;
+  for (char c : model_name_) {
+    if (c == '\\') safe_model += '/';
+    else if (c != '"') safe_model += c;
+  }
+
   os << std::fixed << std::setprecision(3)
      << "{\"isPlaying\":" << (is_playing() ? "true" : "false")
-     << ",\"modelName\":\"" << model_name_ << "\""
+     << ",\"modelName\":\"" << safe_model << "\""
      << ",\"isA2A\":" << (is_a2a() ? "true" : "false")
-     << ",\"metrics\":{"
+     << ",\"localModels\":[\"" << safe_model << "\"]"
+     << ",\"remoteModels\":[\"mrt2_small\",\"mrt2_base\",\"mrt3_base\"]"
+     << ",\"downloadPath\":\"" << dl_str << "\""
+     << ",\"activeNotes\":[";
+  bool first_note = true;
+  for (int p = 0; p < 128; ++p) {
+    if (active_notes_[p].load(std::memory_order_relaxed)) {
+      if (!first_note) os << ",";
+      os << p;
+      first_note = false;
+    }
+  }
+  os << "],\"metrics\":{"
      << "\"generationRtf\":" << m.generation_rtf
      << ",\"frameMs\":" << m.frame_ms
      << ",\"leftLevel\":" << m.left_level
@@ -562,6 +589,21 @@ void CudaRealtimeRunner::handle_ui_message_json(const std::string& json_msg) {
     if (extract_json_string(json_msg, "name", name) && !name.empty()) {
       download_model_async(name);
     }
+  } else if (type == "initResources") {
+    std::string name = "mrt2_small";
+    extract_json_string(json_msg, "modelName", name);
+    download_model_async(name);
+  } else if (type == "selectDownloadFolder") {
+    std::filesystem::path dl_root = std::filesystem::current_path() / "exports";
+    if (const char* up = std::getenv("USERPROFILE")) {
+      dl_root = std::filesystem::path(up) / "Documents" / "Magenta" / "magenta-rt-v3";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dl_root, ec);
+#ifdef _WIN32
+    std::string cmd = "explorer \"" + dl_root.string() + "\"";
+    std::system(cmd.c_str());
+#endif
   }
 }
 

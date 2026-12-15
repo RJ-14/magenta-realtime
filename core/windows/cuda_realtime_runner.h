@@ -86,9 +86,15 @@ class CudaRealtimeRunner {
   /// Thread-safe MusicCoCa 12-level RVQ token update.
   void set_musiccoca_tokens(const std::array<int, 12>& tokens);
 
-  /// Thread-safe MIDI events (callable directly from WinMM callback).
-  void note_on(int pitch) { midi_tracker_.noteOn(pitch); }
-  void note_off(int pitch) { midi_tracker_.noteOff(pitch); }
+  /// Thread-safe MIDI events (callable directly from WinMM callback or UI keyboard).
+  void note_on(int pitch) {
+    if (pitch >= 0 && pitch < 128) active_notes_[pitch].store(true, std::memory_order_relaxed);
+    midi_tracker_.noteOn(pitch);
+  }
+  void note_off(int pitch) {
+    if (pitch >= 0 && pitch < 128) active_notes_[pitch].store(false, std::memory_order_relaxed);
+    midi_tracker_.noteOff(pitch);
+  }
 
   /// Lock-free audio-thread read (called from WASAPI render loop).
   void read_audio_interleaved(float* out_interleaved, std::size_t num_frames);
@@ -153,6 +159,7 @@ class CudaRealtimeRunner {
   std::atomic<float> left_level_{0.0f};
   std::atomic<float> right_level_{0.0f};
   std::atomic<uint64_t> dropped_frames_{0};
+  std::array<std::atomic<bool>, 128> active_notes_{};
 
   std::thread inference_thread_;
 };
