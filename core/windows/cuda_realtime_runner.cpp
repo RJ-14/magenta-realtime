@@ -105,7 +105,7 @@ struct CudaRealtimeRunner::Impl {
   void reset_buffers() {
     torch::NoGradGuard no_grad;
     for (const auto& item : module.named_buffers()) {
-      if (item.name == "state_ss_lookahead_countdown" || item.name == "state_df_prev_frame") {
+      if (item.name == "state_ss_lookahead_countdown") {
         item.value.fill_(1);
       } else if (item.name.rfind("state_", 0) == 0) {
         item.value.zero_();
@@ -438,8 +438,20 @@ void CudaRealtimeRunner::build_mrt3_conditioning(int32_t* out_24) {
   out_24[23] = discretize_cfg(cfg_role_.load(std::memory_order_relaxed), 0.2f, 25, -1.0f) + 6;
 }
 
+namespace {
+std::string resolve_export_pt(const std::string& model_name) {
+  const bool is_base = (model_name == "mrt2_base" || model_name == "mrt3_base");
+  std::filesystem::path p1 = std::filesystem::path("exports") / (model_name + (is_base ? "_w4a32_q8.pt" : "_w4a32.pt"));
+  if (std::filesystem::exists(p1)) return p1.string();
+  std::filesystem::path p2 = std::filesystem::path("exports") / (model_name + ".pt");
+  if (std::filesystem::exists(p2)) return p2.string();
+  if (std::filesystem::exists(model_name)) return model_name;
+  return "";
+}
+}  // namespace
+
 void CudaRealtimeRunner::download_model_async(const std::string& model_name) {
-  std::thread([model_name]() {
+  std::thread([this, model_name]() {
     std::string py = std::filesystem::exists(".venv/Scripts/python.exe")
                          ? ".venv\\Scripts\\python.exe"
                          : "python";
@@ -447,6 +459,31 @@ void CudaRealtimeRunner::download_model_async(const std::string& model_name) {
     std::cout << "[Download] Starting: " << cmd << "\n";
     int rc = std::system(cmd.c_str());
     std::cout << "[Download] Finished (" << model_name << ") rc=" << rc << "\n";
+    if (rc == 0) {
+      select_model_async(model_name);
+    }
+  }).detach();
+}
+
+void CudaRealtimeRunner::select_model_async(const std::string& model_name) {
+  std::thread([this, model_name]() {
+    std::string pt = resolve_export_pt(model_name);
+    if (pt.empty()) {
+      std::cerr << "[SelectModel] No exported .pt found in exports/ for " << model_name << "\n";
+      return;
+    }
+    const bool was_playing = is_playing();
+    const bool was_running = running_.load(std::memory_order_relaxed);
+    stop();
+    std::cout << "[SelectModel] Loading " << pt << "...\n";
+    if (load_model(pt, /*use_cuda_graph=*/true)) {
+      model_name_ = model_name;
+      ring_l_.drain();
+      ring_r_.drain();
+      std::cout << "[SelectModel] Switched active model to " << model_name << "\n";
+    }
+    if (was_running) start();
+    set_playing(was_playing);
   }).detach();
 }
 
@@ -520,12 +557,28 @@ std::string CudaRealtimeRunner::get_ui_state_json() const {
     else if (c != '"') safe_model += c;
   }
 
+  // Scan exports/ for locally available models
+  std::vector<std::string> local_models;
+  for (const char* cand : {"mrt2_small", "mrt2_base", "mrt3_base"}) {
+    if (!resolve_export_pt(cand).empty()) {
+      local_models.emplace_back(cand);
+    }
+  }
+  if (std::find(local_models.begin(), local_models.end(), safe_model) == local_models.end() &&
+      safe_model != "dry-run") {
+    local_models.push_back(safe_model);
+  }
+
   os << std::fixed << std::setprecision(3)
      << "{\"isPlaying\":" << (is_playing() ? "true" : "false")
      << ",\"modelName\":\"" << safe_model << "\""
      << ",\"isA2A\":" << (is_a2a() ? "true" : "false")
-     << ",\"localModels\":[\"" << safe_model << "\"]"
-     << ",\"remoteModels\":[\"mrt2_small\",\"mrt2_base\",\"mrt3_base\"]"
+     << ",\"localModels\":[";
+  for (std::size_t i = 0; i < local_models.size(); ++i) {
+    if (i > 0) os << ",";
+    os << "\"" << local_models[i] << "\"";
+  }
+  os << "],\"remoteModels\":[\"mrt2_small\",\"mrt2_base\",\"mrt3_base\"]"
      << ",\"downloadPath\":\"" << dl_str << "\""
      << ",\"activeNotes\":[";
   bool first_note = true;
@@ -584,6 +637,11 @@ void CudaRealtimeRunner::handle_ui_message_json(const std::string& json_msg) {
     }
   } else if (type == "resetModel") {
     reset_model();
+  } else if (type == "selectModel") {
+    std::string name;
+    if (extract_json_string(json_msg, "name", name) && !name.empty()) {
+      select_model_async(name);
+    }
   } else if (type == "downloadModel") {
     std::string name;
     if (extract_json_string(json_msg, "name", name) && !name.empty()) {

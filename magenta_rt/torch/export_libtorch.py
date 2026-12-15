@@ -369,8 +369,9 @@ def export_torchscript(
         check_trace=False,
     )
     # Reset all state_* buffers back to clean initial state before saving.
+    # (sos_id == 0 for Depthformer, so only state_ss_lookahead_countdown starts at 1.)
     for name, buf in traced.named_buffers():
-      if name in ("state_ss_lookahead_countdown", "state_df_prev_frame"):
+      if name == "state_ss_lookahead_countdown":
         buf.fill_(1)
       elif name.startswith("state_"):
         buf.zero_()

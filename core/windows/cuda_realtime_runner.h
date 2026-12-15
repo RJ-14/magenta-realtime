@@ -102,8 +102,11 @@ class CudaRealtimeRunner {
   /// Lock-free audio-thread write for MRT3 live input (called from WASAPI capture loop).
   void write_input_audio_interleaved(const float* in_interleaved, std::size_t num_frames);
 
-  /// Triggers background download + TorchScript export via `.venv` python.
+  /// Triggers background download + TorchScript export via `.venv` python, then auto-loads it.
   void download_model_async(const std::string& model_name);
+
+  /// Hot-swaps the active TorchScript model from `exports/` in the background.
+  void select_model_async(const std::string& model_name);
 
   /// Run a synchronous C++ benchmark of `steps` frames (for CLI verification).
   void benchmark(int steps = 100);
