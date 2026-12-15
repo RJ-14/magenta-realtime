@@ -309,6 +309,7 @@ def main() -> None:
   parser.add_argument("--device", type=str, default=None, help="cuda or cpu (default: auto).")
   parser.add_argument("--bits", type=int, default=4, choices=[0, 4, 8], help="Weight quantization bits (0=FP32, 4=W4A32, 8=W8A32).")
   parser.add_argument("--group-size", type=int, default=None, help="Quantization group size (default: 32 for 4-bit, 64 for 8-bit).")
+  parser.add_argument("--active-codebooks", type=int, default=None, help="Active RVQ codebooks (default: 8 for mrt2_base, 12 for mrt2_small).")
   parser.add_argument("--no-cuda-graph", action="store_true", help="Disable CUDA Graph capture.")
   parser.add_argument("--no-audio", action="store_true", help="Disable local audio playback.")
   parser.add_argument("--host", default="127.0.0.1")
@@ -323,6 +324,17 @@ def main() -> None:
     from magenta_rt.torch.download import download_model, get_resources_dir
     ckpt = str(download_model(args.model, progress_cb=lambda f, m: logger.info("[%d%%] %s", int(f * 100), m)))
     res_dir = res_dir or str(get_resources_dir())
+  else:
+    from magenta_rt.torch.download import get_checkpoint_path, get_resources_dir
+    if ckpt is None and args.model in ("mrt2_small", "mrt2_base"):
+      candidate = get_checkpoint_path(args.model)
+      if candidate.exists():
+        ckpt = str(candidate)
+        logger.info("Auto-detected local checkpoint: %s", ckpt)
+    if res_dir is None:
+      rdir = get_resources_dir()
+      if (rdir / "musiccoca").exists():
+        res_dir = str(rdir)
 
   engine = TorchRealtimeEngine(
       model_name=args.model,
@@ -333,6 +345,7 @@ def main() -> None:
       group_size=args.group_size,
       use_cuda_graph=not args.no_cuda_graph,
       enable_audio=not args.no_audio,
+      num_active_codebooks=args.active_codebooks,
   )
   engine.start()
 

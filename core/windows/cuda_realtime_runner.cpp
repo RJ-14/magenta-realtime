@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 #ifdef MAGENTART_WITH_LIBTORCH
@@ -101,9 +102,29 @@ struct CudaRealtimeRunner::Impl {
   torch::Tensor audio_out;
   torch::Tensor audio_cpu;
   std::unique_ptr<at::cuda::CUDAGraph> graph;
+  std::unordered_map<std::string, torch::Tensor> initial_state_buffers;
+
+  void snapshot_initial_buffers() {
+    torch::NoGradGuard no_grad;
+    initial_state_buffers.clear();
+    for (const auto& item : module.named_buffers()) {
+      if (item.name.rfind("state_", 0) == 0) {
+        initial_state_buffers[item.name] = item.value.clone();
+      }
+    }
+  }
 
   void reset_buffers() {
     torch::NoGradGuard no_grad;
+    if (!initial_state_buffers.empty()) {
+      for (const auto& item : module.named_buffers()) {
+        auto it = initial_state_buffers.find(item.name);
+        if (it != initial_state_buffers.end()) {
+          item.value.copy_(it->second);
+        }
+      }
+      return;
+    }
     for (const auto& item : module.named_buffers()) {
       if (item.name == "state_ss_lookahead_countdown") {
         item.value.fill_(1);
@@ -192,6 +213,7 @@ bool CudaRealtimeRunner::load_model(const std::string& model_pt_path,
     impl_->device = torch::cuda::is_available() ? torch::kCUDA : torch::kCPU;
     impl_->module = torch::jit::load(model_pt_path, impl_->device);
     impl_->module.eval();
+    impl_->snapshot_initial_buffers();
     impl_->model_loaded = true;
     model_name_ = model_pt_path;
 

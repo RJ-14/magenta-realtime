@@ -88,6 +88,10 @@ class CUDAGraphFrameRunner:
         (batch_size, 1, num_q), device=self.device, dtype=torch.int32
     )
 
+    # Optional post-prefill state snapshot (restored on reset_state())
+    self._prefilled_df_state: DepthformerState | None = None
+    self._prefilled_ss_state: SpectroStreamState | None = None
+
     self._graph: torch.cuda.CUDAGraph | None = None
     if self.use_cuda_graph:
       self._capture(warmup_steps=warmup_steps)
@@ -138,12 +142,65 @@ class CUDAGraphFrameRunner:
     self.reset_state()
     logger.info("CUDA Graph captured successfully.")
 
+  @torch.inference_mode()
+  def prefill_silence(
+      self,
+      conditioning_frame: torch.Tensor,
+      num_frames: int = 100,
+      temperature: float = 1.3,
+      top_k: int = 40,
+  ) -> None:
+    """Fills the temporal KV cache with silent audio tokens (matching Mac prefill_silence).
+
+    Checkpoints the resulting post-prefill state so subsequent ``reset_state()``
+    calls restore it instantaneously without re-running prefill.
+    """
+    from magenta_rt.config import SILENT_SPECTROSTREAM_TOKENS
+
+    self._prefilled_df_state = None
+    self._prefilled_ss_state = None
+    self.reset_state()
+
+    num_q = self.depthformer.config.num_codebooks
+    cb_size = self.depthformer.config.codebook_size
+    n_res = self.depthformer.config.num_reserved_tokens
+    forced = torch.tensor(
+        [SILENT_SPECTROSTREAM_TOKENS[q] + n_res + q * cb_size for q in range(num_q)],
+        device=self.device,
+        dtype=torch.int32,
+    ).view(1, num_q).expand(self.batch_size, num_q).contiguous()
+
+    cond_dev = conditioning_frame.to(device=self.device, dtype=torch.int32)
+    num_active = self.depthformer.config.num_active_codebooks or num_q
+    for _ in range(num_frames):
+      sampled, next_df = self.depthformer.step(
+          cond_dev,
+          self._df_state,
+          temperature=temperature,
+          top_k=top_k,
+          forced_output=forced,
+      )
+      codes = convert_from_unique_codes(
+          sampled, codebook_size=cb_size, num_reserved_tokens=n_res
+      )
+      _, next_ss = self.spectrostream.step(codes[:, :, :num_active], self._ss_state)
+      self._df_state.copy_(next_df)
+      self._ss_state.copy_(next_ss)
+
+    self._prefilled_df_state = self._df_state.clone()
+    self._prefilled_ss_state = self._ss_state.clone()
+    logger.info("Silent prefill complete (%d frames).", num_frames)
+
   def reset_state(self) -> None:
     """Resets Depthformer + SpectroStream streaming state in-place."""
-    fresh_df = self.depthformer.init_state(self.batch_size, self.device)
-    fresh_ss = self.spectrostream.init_state(self.batch_size, self.device)
-    self._df_state.copy_(fresh_df)
-    self._ss_state.copy_(fresh_ss)
+    if self._prefilled_df_state is not None and self._prefilled_ss_state is not None:
+      self._df_state.copy_(self._prefilled_df_state)
+      self._ss_state.copy_(self._prefilled_ss_state)
+    else:
+      fresh_df = self.depthformer.init_state(self.batch_size, self.device)
+      fresh_ss = self.spectrostream.init_state(self.batch_size, self.device)
+      self._df_state.copy_(fresh_df)
+      self._ss_state.copy_(fresh_ss)
 
   @torch.inference_mode()
   def step(

@@ -376,6 +376,84 @@ def export_torchscript(
       elif name.startswith("state_"):
         buf.zero_()
 
+    # Bake 100-frame silent prefill into the exported MRT2 state_* buffers when
+    # exporting a real checkpoint so MagentaRTWindows.exe starts cleanly with
+    # zero extra startup time (matching Mac's prefill_silence).
+    if checkpoint_path is not None and model_name not in ("mrt2_tiny", "mrt3_base"):
+      from magenta_rt.config import SILENT_SPECTROSTREAM_TOKENS
+      from magenta_rt.torch.system import MUSICCOCA_RVQ_LEVELS, build_mrt2_conditioning_frame
+
+      print(f"Baking 100-frame silent prefill into {output_path}...")
+      c_sil = build_mrt2_conditioning_frame(
+          sampler.config.input_configs,
+          musiccoca_tokens=[-1] * MUSICCOCA_RVQ_LEVELS,
+          cfg_musiccoca=3.0,
+          cfg_notes=0.1,
+          cfg_drums=1.0,
+      )
+      cond_sil = torch.from_numpy(c_sil.reshape(1, 1, -1)).to(device=device, dtype=torch.int32)
+      n_res = sampler.config.num_reserved_tokens
+      forced = torch.tensor(
+          [SILENT_SPECTROSTREAM_TOKENS[q] + n_res + q * cb_size for q in range(num_q)],
+          device=device,
+          dtype=torch.int32,
+      ).view(1, num_q)
+      df_st, ss_st = sampler.init_state(1, device)
+      for _ in range(100):
+        _, _, (df_st, ss_st) = sampler.step(
+            cond_sil,
+            (df_st, ss_st),
+            temperature=1.3,
+            top_k=40,
+            forced_output=forced,
+        )
+
+      prefill_map: dict[str, torch.Tensor] = {
+          "state_df_prev_frame": df_st.previous_frame,
+          "state_df_step_index": df_st.step_index,
+          "state_ss_lookahead_countdown": ss_st.lookahead_countdown,
+          "state_ss_istft_ola": ss_st.istft_ola_buf,
+      }
+      for i, (sa, ca) in enumerate(df_st.encoder_caches):
+        prefill_map[f"state_enc_{i}_sa_k"] = sa.k
+        prefill_map[f"state_enc_{i}_sa_v"] = sa.v
+        prefill_map[f"state_enc_{i}_sa_mask"] = sa.mask
+        prefill_map[f"state_enc_{i}_sa_pos"] = sa.pos
+        if ca is not None:
+          prefill_map[f"state_enc_{i}_ca_k"] = ca.k
+          prefill_map[f"state_enc_{i}_ca_v"] = ca.v
+          prefill_map[f"state_enc_{i}_ca_mask"] = ca.mask
+          prefill_map[f"state_enc_{i}_ca_pos"] = ca.pos
+      for i, (sa, ca) in enumerate(df_st.temporal_caches):
+        prefill_map[f"state_temp_{i}_sa_k"] = sa.k
+        prefill_map[f"state_temp_{i}_sa_v"] = sa.v
+        prefill_map[f"state_temp_{i}_sa_mask"] = sa.mask
+        prefill_map[f"state_temp_{i}_sa_pos"] = sa.pos
+        if ca is not None:
+          prefill_map[f"state_temp_{i}_ca_k"] = ca.k
+          prefill_map[f"state_temp_{i}_ca_v"] = ca.v
+          prefill_map[f"state_temp_{i}_ca_mask"] = ca.mask
+          prefill_map[f"state_temp_{i}_ca_pos"] = ca.pos
+      if ss_st.input_ru_state[0] is not None:
+        prefill_map["state_ss_ru_0"] = ss_st.input_ru_state[0]
+      if ss_st.input_ru_state[1] is not None:
+        prefill_map["state_ss_ru_1"] = ss_st.input_ru_state[1]
+      if ss_st.dec0_state[0] is not None:
+        prefill_map["state_ss_dec0_0"] = ss_st.dec0_state[0]
+      if ss_st.dec0_state[1] is not None:
+        prefill_map["state_ss_dec0_1"] = ss_st.dec0_state[1]
+      for i, (s0, s1) in enumerate(ss_st.parallel_block_states):
+        if s0 is not None:
+          prefill_map[f"state_ss_par_{i}_0"] = s0
+        if s1 is not None:
+          prefill_map[f"state_ss_par_{i}_1"] = s1
+      if ss_st.output_conv_state is not None:
+        prefill_map["state_ss_out_conv"] = ss_st.output_conv_state
+
+      for name, buf in traced.named_buffers():
+        if name in prefill_map:
+          buf.copy_(prefill_map[name])
+
   out = Path(output_path)
   out.parent.mkdir(parents=True, exist_ok=True)
   traced.save(str(out))

@@ -244,6 +244,18 @@ class MagentaRTTorchSystem:
   def reset(self) -> None:
     self.runner.reset_state()
 
+  def prefill_silence(self, num_frames: int = 100) -> None:
+    """Prefills the KV cache with silent audio tokens (matching Mac prefill_silence)."""
+    c_sil = build_mrt2_conditioning_frame(
+        self.sampler.config.input_configs,
+        musiccoca_tokens=[-1] * MUSICCOCA_RVQ_LEVELS,
+        cfg_musiccoca=3.0,
+        cfg_notes=0.1,
+        cfg_drums=1.0,
+    )
+    cond_t = torch.from_numpy(c_sil.reshape(1, 1, -1))
+    self.runner.prefill_silence(cond_t, num_frames=num_frames)
+
   def generate_frame(
       self,
       conditioning_frame: np.ndarray,
@@ -505,6 +517,7 @@ class TorchRealtimeEngine:
       use_cuda_graph: bool = True,
       enable_audio: bool = True,
       audio_device: int | str | None = None,
+      num_active_codebooks: int | None = None,
   ):
     self.model_name = model_name
     self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
@@ -515,6 +528,9 @@ class TorchRealtimeEngine:
     self.enable_audio = enable_audio
     self.audio_device = audio_device
 
+    if num_active_codebooks is None and model_name == "mrt2_base":
+      num_active_codebooks = 8
+
     self.system = MagentaRTTorchSystem(
         size=model_name,
         checkpoint=checkpoint_path,
@@ -522,7 +538,11 @@ class TorchRealtimeEngine:
         bits=bits,
         group_size=group_size,
         use_cuda_graph=use_cuda_graph,
+        num_active_codebooks=num_active_codebooks,
     )
+    if checkpoint_path is not None and model_name != "mrt2_tiny":
+      logger.info("Running 100-frame silent prefill for %s...", model_name)
+      self.system.prefill_silence(num_frames=100)
     self.musiccoca = WindowsMusicCoCaWrapper(self.resources_dir)
     self.midi_tracker = MidiNoteTracker()
     self.ring_buffer = StereoRingBuffer(capacity_frames=FRAME_SAMPLES * 16)
@@ -685,6 +705,9 @@ class TorchRealtimeEngine:
             use_cuda_graph=self.use_cuda_graph,
             num_active_codebooks=8 if is_base else None,
         )
+        if ckpt_arg is not None and name != "mrt2_tiny":
+          logger.info("Running 100-frame silent prefill for %s...", name)
+          new_sys.prefill_silence(num_frames=100)
         self.ring_buffer.clear()
         self.system = new_sys
         self.model_name = name
