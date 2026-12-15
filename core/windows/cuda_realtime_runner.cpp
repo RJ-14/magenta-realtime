@@ -26,6 +26,7 @@
 #ifdef MAGENTART_WITH_LIBTORCH
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <torch/script.h>
@@ -178,8 +179,8 @@ bool CudaRealtimeRunner::load_model(const std::string& model_pt_path,
 
     if (use_cuda_graph && impl_->device.is_cuda()) {
       torch::NoGradGuard no_grad;
-      auto capture_stream = at::cuda::getStreamFromPool();
-      at::cuda::CUDAStreamGuard guard(capture_stream);
+      auto capture_stream = c10::cuda::getStreamFromPool();
+      c10::cuda::CUDAStreamGuard guard(capture_stream);
       // Warmup
       for (int i = 0; i < 3; ++i) {
         auto out = impl_->module.forward({impl_->cond_buf, impl_->temp_buf, impl_->topk_buf, impl_->gumbel_buf}).toTensor();
