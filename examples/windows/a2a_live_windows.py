@@ -150,6 +150,7 @@ def run_live(
         if system.device.type == "cuda":
           torch.cuda.synchronize(system.device)
         recent_ms.append((time.perf_counter() - t0) * 1000.0)
+        out = np.clip(0.5 * out, -1.0, 1.0)
         recent_in.append(block)
         recent_out.append(out)
         if out_ch == 1:

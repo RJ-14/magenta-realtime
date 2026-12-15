@@ -775,7 +775,8 @@ class TorchRealtimeEngine:
       with self._params_lock:
         mute = self.params.mute
         vol_db = self.params.volume_db
-      gain = 0.0 if mute else (10.0 ** (vol_db / 20.0))
+      # 0.5 headroom matches JAX/MLX _float_samples_to_int16(gain=0.5).
+      gain = 0.0 if mute else (0.5 * (10.0 ** (vol_db / 20.0)))
       outdata[:] = np.clip(chunk * gain, -1.0, 1.0)
 
     try:

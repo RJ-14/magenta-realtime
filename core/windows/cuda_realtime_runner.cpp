@@ -379,7 +379,7 @@ void CudaRealtimeRunner::read_audio_interleaved(float* out_interleaved,
   float tmp_r[2048];
   const float gain = mute_.load(std::memory_order_relaxed)
                          ? 0.0f
-                         : std::pow(10.0f, volume_db_.load(std::memory_order_relaxed) / 20.0f);
+                         : 0.5f * std::pow(10.0f, volume_db_.load(std::memory_order_relaxed) / 20.0f);
 
   std::size_t done = 0;
   while (done < num_frames) {
