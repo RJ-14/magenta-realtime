@@ -33,6 +33,12 @@ set(MAGENTART_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 option(MAGENTART_USE_LIBTORCH "Link LibTorch C++ for .pt model execution" ON)
 set(_HAS_LIBTORCH FALSE)
 if(MAGENTART_USE_LIBTORCH)
+  find_package(CUDAToolkit QUIET)
+  # CUDA 12.4+ dropped nvToolsExt in favor of header-only NVTX3, but PyTorch
+  # 2.6's Caffe2/public/cuda.cmake still references CUDA::nvToolsExt.
+  if(NOT TARGET CUDA::nvToolsExt)
+    add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
+  endif()
   if(NOT DEFINED Torch_DIR AND EXISTS "${MAGENTART_ROOT}/.venv/Lib/site-packages/torch/share/cmake/Torch")
     set(Torch_DIR "${MAGENTART_ROOT}/.venv/Lib/site-packages/torch/share/cmake/Torch")
   endif()
