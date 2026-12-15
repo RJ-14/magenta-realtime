@@ -174,3 +174,74 @@ class CUDAGraphFrameRunner:
       self._run_body()
 
     return self._audio_out.clone(), self._tokens_out.clone()
+
+
+class CUDAGraphA2AFrameRunner(CUDAGraphFrameRunner):
+  """Fuses MRT3 SpectroStreamEncoder + Depthformer + SpectroStreamDecoder in ONE CUDA Graph.
+
+  Eliminates both eager Python kernel launch overhead (~20 ms on WDDM) for the
+  encoder and the GPU->CPU->GPU sync between encoder RVQ codes and Depthformer.
+  """
+
+  def __init__(
+      self,
+      audio_encoder,
+      depthformer: Depthformer,
+      spectrostream: SpectroStreamDecoder,
+      audio_slice_start: int,
+      audio_slice_end: int,
+      audio_token_offset: int,
+      batch_size: int = 1,
+      device: torch.device | str = "cuda",
+      use_cuda_graph: bool = True,
+      warmup_steps: int = 3,
+  ):
+    self.audio_encoder = audio_encoder
+    self._audio_slice_start = int(audio_slice_start)
+    self._audio_slice_end = int(audio_slice_end)
+    self._audio_token_offset = int(audio_token_offset)
+    dev = torch.device(device)
+    self._audio_in_buf = torch.zeros(
+        (batch_size, 1920, 2), device=dev, dtype=torch.float32
+    )
+    self._enc_state = audio_encoder.init_state(batch_size, dev)
+    super().__init__(
+        depthformer=depthformer,
+        spectrostream=spectrostream,
+        batch_size=batch_size,
+        device=device,
+        use_cuda_graph=use_cuda_graph,
+        warmup_steps=warmup_steps,
+    )
+
+  def _run_body(self) -> None:
+    in_codes, next_enc = self.audio_encoder.step(self._audio_in_buf, self._enc_state)
+    self._enc_state.copy_(next_enc)
+    # Splice encoded audio tokens directly into conditioning buffer on GPU (zero CPU sync).
+    self._cond_buf[
+        :, :, self._audio_slice_start : self._audio_slice_end
+    ].copy_(in_codes + self._audio_token_offset)
+    super()._run_body()
+
+  def reset_state(self) -> None:
+    super().reset_state()
+    fresh_enc = self.audio_encoder.init_state(self.batch_size, self.device)
+    self._enc_state.copy_(fresh_enc)
+
+  @torch.inference_mode()
+  def step_a2a(
+      self,
+      input_waveform: torch.Tensor,
+      conditioning_tokens: torch.Tensor,
+      temperature: float = 1.0,
+      top_k: int = 30,
+      gumbel_noise: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Executes one fused 40 ms MRT3 frame (Encode + Depthformer + Decode)."""
+    self._audio_in_buf.copy_(input_waveform.to(device=self.device, dtype=torch.float32))
+    return self.step(
+        conditioning_tokens,
+        temperature=temperature,
+        top_k=top_k,
+        gumbel_noise=gumbel_noise,
+    )

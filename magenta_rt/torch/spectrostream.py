@@ -790,7 +790,8 @@ class SpectroStreamEncoder(nn.Module):
     for i in range(Q):
       cb = self.quantizer_embedding[i]  # [1024, 256]
       cb_sq = (cb * cb).sum(dim=-1)     # [1024]
-      dist = (residual * residual).sum(dim=-1, keepdim=True) - 2.0 * torch.matmul(residual, cb.t()) + cb_sq
+      # ||r||^2 is constant across codebook entries so argmin(||r - c||^2) == argmin(||c||^2 - 2 r.c).
+      dist = cb_sq - 2.0 * torch.matmul(residual, cb.t())
       c_i = torch.argmin(dist, dim=-1)  # [B, 1]
       q_i = F.embedding(c_i, cb)
       residual = residual - q_i

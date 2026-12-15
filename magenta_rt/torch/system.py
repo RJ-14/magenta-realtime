@@ -904,19 +904,33 @@ class MagentaRTA2ATorchSystem:
     if bits is not None:
       quantize_model(self.sampler.depthformer, bits=bits, group_size=group_size)
 
-    self.runner = CUDAGraphFrameRunner(
+    # Locate INPUT_SPECTROSTREAM slice and token_offset in mrt3_base input_configs
+    from magenta_rt.config import INPUT_SPECTROSTREAM
+    audio_start, audio_end, audio_offset = 0, 8, 7
+    cursor = 0
+    for cfg in self.sampler.config.input_configs:
+      n = cfg.rvq_truncation_level
+      if cfg.key == INPUT_SPECTROSTREAM.key:
+        audio_start, audio_end, audio_offset = cursor, cursor + n, cfg.token_offset
+        break
+      cursor += n
+
+    from .cuda_graph_runner import CUDAGraphA2AFrameRunner
+    self.runner = CUDAGraphA2AFrameRunner(
+        self.audio_encoder,
         self.sampler.depthformer,
         self.sampler.spectrostream,
+        audio_slice_start=audio_start,
+        audio_slice_end=audio_end,
+        audio_token_offset=audio_offset,
         batch_size=1,
         device=self.device,
         use_cuda_graph=use_cuda_graph,
     )
-    self._enc_state = self.audio_encoder.init_state(1, self.device)
     self.musiccoca = WindowsMusicCoCaWrapper(Path(resources_dir) if resources_dir else None)
 
   def reset(self) -> None:
     self.runner.reset_state()
-    self._enc_state = self.audio_encoder.init_state(1, self.device)
 
   @torch.inference_mode()
   def step_audio(
@@ -937,19 +951,17 @@ class MagentaRTA2ATorchSystem:
     elif arr.shape[1] == 1:
       arr = np.concatenate([arr, arr], axis=-1)
 
-    wav_t = torch.from_numpy(arr[None, :FRAME_SAMPLES, :2]).to(self.device)
-    codes_t, self._enc_state = self.audio_encoder.step(wav_t, self._enc_state)
-    in_tokens = codes_t[0, 0].cpu().numpy().tolist()
-
+    wav_t = torch.from_numpy(arr[None, :FRAME_SAMPLES, :2])
+    # Placeholder zeros for input_audio_tokens; overwritten on GPU inside the CUDA Graph.
     cond = build_mrt3_conditioning_frame(
         self.sampler.config.input_configs,
         musiccoca_tokens=musiccoca_tokens or list(DEFAULT_PIANO_MUSICCOCA_TOKENS),
-        input_audio_tokens=in_tokens,
+        input_audio_tokens=[0] * 8,
         role=role,
         cfg_musiccoca=cfg_musiccoca,
         cfg_audio=cfg_audio,
         cfg_role=cfg_role,
     )
     cond_t = torch.from_numpy(cond.reshape(1, 1, -1))
-    out_t, _ = self.runner.step(cond_t, temperature=temperature, top_k=top_k)
+    out_t, _ = self.runner.step_a2a(wav_t, cond_t, temperature=temperature, top_k=top_k)
     return out_t[0].cpu().numpy()
