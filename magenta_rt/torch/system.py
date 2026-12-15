@@ -197,7 +197,8 @@ class MagentaRTTorchSampler(nn.Module):
         codebook_size=self.config.codebook_size,
         num_reserved_tokens=self.config.num_reserved_tokens,
     )
-    audio, next_ss = self.spectrostream.step(codes, ss_state)
+    num_active = self.config.num_active_codebooks or self.config.num_codebooks
+    audio, next_ss = self.spectrostream.step(codes[:, :, :num_active], ss_state)
     return audio, sampled, (next_df, next_ss)
 
 

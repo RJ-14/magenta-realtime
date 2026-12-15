@@ -105,7 +105,7 @@ struct CudaRealtimeRunner::Impl {
   void reset_buffers() {
     torch::NoGradGuard no_grad;
     for (const auto& item : module.named_buffers()) {
-      if (item.name == "state_ss_lookahead_countdown") {
+      if (item.name == "state_ss_lookahead_countdown" || item.name == "state_df_prev_frame") {
         item.value.fill_(1);
       } else if (item.name.rfind("state_", 0) == 0) {
         item.value.zero_();
@@ -433,9 +433,9 @@ void CudaRealtimeRunner::build_mrt3_conditioning(int32_t* out_24) {
   for (int i = 8; i < 12; ++i) out_24[i] = -1 + kTokOffset;
   for (int i = 12; i < 20; ++i) out_24[i] = kTokOffset;
   out_24[20] = role_index_.load(std::memory_order_relaxed) + kTokOffset;
-  out_24[21] = discretize_cfg(cfg_musiccoca_.load(std::memory_order_relaxed), 0.2f, 25, -1.0f) + kTokOffset;
-  out_24[22] = discretize_cfg(cfg_audio_.load(std::memory_order_relaxed), 0.2f, 10, 0.0f) + kTokOffset;
-  out_24[23] = discretize_cfg(cfg_role_.load(std::memory_order_relaxed), 0.2f, 25, -1.0f) + kTokOffset;
+  out_24[21] = discretize_cfg(cfg_musiccoca_.load(std::memory_order_relaxed), 0.2f, 25, -1.0f) + 6;
+  out_24[22] = discretize_cfg(cfg_audio_.load(std::memory_order_relaxed), 0.1f, 20, 0.0f) + 6;
+  out_24[23] = discretize_cfg(cfg_role_.load(std::memory_order_relaxed), 0.2f, 25, -1.0f) + 6;
 }
 
 void CudaRealtimeRunner::download_model_async(const std::string& model_name) {

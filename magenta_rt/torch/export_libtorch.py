@@ -188,7 +188,8 @@ class StatefulExportWrapper(nn.Module):
         codebook_size=self.codebook_size,
         num_reserved_tokens=self.num_reserved_tokens,
     )
-    audio, next_ss = self.spectrostream.step(codes, ss_st)
+    num_active = self.depthformer.config.num_active_codebooks or self.depthformer.config.num_codebooks
+    audio, next_ss = self.spectrostream.step(codes[:, :, :num_active], ss_st)
 
     # Update non-KV buffers in-place (KV caches are already updated in-place).
     self.state_df_prev_frame.copy_(next_df.previous_frame)
@@ -369,7 +370,7 @@ def export_torchscript(
     )
     # Reset all state_* buffers back to clean initial state before saving.
     for name, buf in traced.named_buffers():
-      if name == "state_ss_lookahead_countdown":
+      if name in ("state_ss_lookahead_countdown", "state_df_prev_frame"):
         buf.fill_(1)
       elif name.startswith("state_"):
         buf.zero_()

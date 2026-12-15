@@ -105,7 +105,8 @@ class CUDAGraphFrameRunner:
         codebook_size=self.depthformer.config.codebook_size,
         num_reserved_tokens=self.depthformer.config.num_reserved_tokens,
     )
-    audio, next_ss = self.spectrostream.step(codes, self._ss_state)
+    num_active = self.depthformer.config.num_active_codebooks or self.depthformer.config.num_codebooks
+    audio, next_ss = self.spectrostream.step(codes[:, :, :num_active], self._ss_state)
 
     self._df_state.copy_(next_df)
     self._ss_state.copy_(next_ss)

@@ -247,19 +247,23 @@ def quantize_model(
     module: nn.Module,
     bits: int = 4,
     group_size: int | None = None,
-    skip_names: Iterable[str] = (),
+    skip_names: Iterable[str] | None = None,
 ) -> int:
   """Replaces eligible ``nn.Linear`` submodules in-place with ``QuantizedLinear``.
 
   Skips linear layers whose ``in_features`` is not divisible by ``group_size``
-  or whose full name matches ``skip_names``.
+  or whose full name matches ``skip_names``. By default skips ``to_logits`` and
+  ``mulan_adapter`` at 4-bit to preserve logit and style-conditioning fidelity.
 
   Returns:
     Number of replaced ``nn.Linear`` layers.
   """
   if group_size is None:
     group_size = 32 if bits == 4 else 64
-  skip_set = set(skip_names)
+  if skip_names is None:
+    skip_set = {"to_logits", "mulan_adapter"} if bits == 4 else set()
+  else:
+    skip_set = set(skip_names)
   replaced = 0
 
   def _recurse(parent: nn.Module, prefix: str) -> None:
