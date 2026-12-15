@@ -19,28 +19,46 @@ P4000) via W4A32/W8A32 group-wise weight-only quantization and CUDA Graphs.
 """
 
 from .depthformer import Depthformer, DepthformerConfig, DepthformerState
-from .load_weights import load_checkpoint_weights, load_jax_safetensors_dict
+from .load_weights import (
+    load_checkpoint_weights,
+    load_jax_safetensors_dict,
+    load_spectrostream_encoder_weights,
+)
 from .quantize import QuantizedLinear, quantize_model
-from .spectrostream import SpectroStreamDecoder, SpectroStreamState
+from .spectrostream import (
+    SpectroStreamDecoder,
+    SpectroStreamEncoder,
+    SpectroStreamEncoderState,
+    SpectroStreamState,
+)
 from .system import (
+    MagentaRTA2ATorchSystem,
     MagentaRTTorchSampler,
     MagentaRTTorchSystem,
     MidiNoteTracker,
     TorchRealtimeEngine,
+    build_mrt2_conditioning_frame,
+    build_mrt3_conditioning_frame,
 )
 
 __all__ = [
     "Depthformer",
     "DepthformerConfig",
     "DepthformerState",
+    "MagentaRTA2ATorchSystem",
     "MagentaRTTorchSampler",
     "MagentaRTTorchSystem",
     "MidiNoteTracker",
     "QuantizedLinear",
     "SpectroStreamDecoder",
+    "SpectroStreamEncoder",
+    "SpectroStreamEncoderState",
     "SpectroStreamState",
     "TorchRealtimeEngine",
+    "build_mrt2_conditioning_frame",
+    "build_mrt3_conditioning_frame",
     "load_checkpoint_weights",
     "load_jax_safetensors_dict",
+    "load_spectrostream_encoder_weights",
     "quantize_model",
 ]

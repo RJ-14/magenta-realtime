@@ -220,6 +220,29 @@ def test_torchscript_export_roundtrip(tmp_path):
       assert torch.isfinite(audio).all()
 
 
+def test_mrt3_spectrostream_encoder_and_conditioning():
+  from magenta_rt.torch.spectrostream import SpectroStreamEncoder
+  from magenta_rt.torch.system import build_mrt3_conditioning_frame
+
+  enc = SpectroStreamEncoder(encoded_truncation_level=8).eval()
+  st = enc.init_state(1, torch.device("cpu"))
+  wav = torch.randn(1, FRAME_SAMPLES, 2)
+  with torch.no_grad():
+    codes, st = enc.step(wav, st)
+  assert codes.shape == (1, 1, 8)
+  assert (codes >= 0).all() and (codes < 1024).all()
+
+  cfg = get_depthformer_config("mrt3_base")
+  cond = build_mrt3_conditioning_frame(
+      cfg.input_configs,
+      musiccoca_tokens=list(DEFAULT_PIANO_MUSICCOCA_TOKENS),
+      input_audio_tokens=codes[0, 0].tolist(),
+      role="bass",
+  )
+  assert cond.shape == (cfg.input_num_channels,)
+  assert cond.shape == (24,)
+
+
 def test_jax_to_torch_parity_depthformer_and_spectrostream():
   """End-to-end float32 numerical parity between JAX MagentaRTSampler and PyTorch."""
   jax = pytest.importorskip("jax")

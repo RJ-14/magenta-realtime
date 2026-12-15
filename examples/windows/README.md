@@ -10,49 +10,66 @@ Real-time streaming Magenta RealTime 2 (MRT2) for Windows workstations with NVID
 
 ## Prerequisites on Windows
 
-1. **NVIDIA Driver** + **CUDA Toolkit 12.1** (Pascal `sm_61` is supported through CUDA 12.x).
-2. **Visual Studio 2022 Build Tools** (Desktop development with C++, for `cl.exe`).
+1. **NVIDIA Driver** + **CUDA Toolkit 12.4.1** (Pascal `sm_61` is supported through CUDA 12.4 + PyTorch `2.6.0+cu124`).
+2. **Visual Studio 2022 Build Tools** (Desktop development with C++, run builds from **x64 Native Tools Command Prompt for VS 2022**).
 3. **Python 3.12** and **Node.js 20+** (for building the MRT2 React UI).
+
+## Verified Quadro P4000 (8 GB, Pascal `sm_61`) Benchmarks
+
+Budget is **40.0 ms / frame** (25 Hz, `RTF < 1.0`):
+
+| Model | Mode | Mean | P50 | P95 | VRAM | Status |
+|---|---|---|---|---|---|---|
+| `mrt2_small` (230M, W4A32, 12 RVQs) | Python CUDA Graph | **16.94 ms** | 17.32 ms | 18.50 ms | 439 MB | **REAL-TIME (0.42×)** |
+| `mrt2_base` (2.4B, W4A32 g=64, 8 RVQs) | Python CUDA Graph | **28.96 ms** | 28.74 ms | 30.44 ms | 1.80 GB | **REAL-TIME (0.72×)** |
+| `mrt2_base` (2.4B, W4A32 g=64, 8 RVQs) | **Phase B Native C++ (`MagentaRTWindows.exe`)** | **29.01 ms** | 28.27 ms | 31.22 ms | 1.80 GB | **REAL-TIME (0.73×)** |
 
 ## Quick Start
 
-Open **Developer PowerShell for VS 2022** in the repo root and run:
+Open **x64 Native Tools Command Prompt for VS 2022** in the repo root and run:
 
-```powershell
+```bat
 powershell -ExecutionPolicy Bypass -File examples\windows\install_windows.ps1
 ```
 
 ### 1. Benchmark Your Quadro P4000 (no checkpoint download needed)
 
-```powershell
-.venv\Scripts\Activate.ps1
+```bat
+.venv\Scripts\activate.bat
 
-# Guaranteed real-time target (230M params):
+REM MRT2 Small (230M):
 python examples\windows\bench_cuda.py --model mrt2_small --bits 4 --steps 100
 
-# Stretch target (2.4B params at W4A32):
-python examples\windows\bench_cuda.py --model mrt2_base --bits 4 --group-size 64 --steps 100
+REM MRT2 Base (2.4B, W4A32 g=64, 8 RVQs):
+python examples\windows\bench_cuda.py --model mrt2_base --bits 4 --group-size 64 --active-codebooks 8 --steps 100
+
+REM MRT3 Base End-to-End (SpectroStream Encoder + MRT3 Base + Decoder):
+python examples\windows\a2a_live_windows.py --bench 100
 ```
 
-Target budget is **40.0 ms / frame** (25 Hz, `RTF < 1.0`).
+### 2. Run MRT2 Live Real-Time App (Phase A+ Web Server or Phase B Native C++ App)
 
-### 2. Download Checkpoints & MusicCoCa Resources
-
-Download `mrt2_small.safetensors` (or `mrt2_base.safetensors`) and the `musiccoca/` TFLite assets from Hugging Face (`google/magenta-realtime-2`), or run:
-
-```powershell
-mrt checkpoints download mrt2_small
-mrt models init
+**Phase A+ (FastAPI + WebSocket + Official MRT2 React UI):**
+```bat
+python examples\windows\server.py ^
+    --model mrt2_base ^
+    --checkpoint "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\checkpoints\mrt2_base.safetensors" ^
+    --resources "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\resources" ^
+    --bits 4 --group-size 64 --active-codebooks 8
 ```
+Then open **http://127.0.0.1:8765** in Edge/Chrome.
 
-### 3. Run the Live Real-Time App
+**Phase B (Native Windows C++20 Standalone App — WASAPI + WinMM MIDI + WebView2):**
+See [examples/windows/native/README.md](native/README.md).
 
-```powershell
-python examples\windows\server.py `
-    --model mrt2_small `
-    --checkpoint "$env:USERPROFILE\Documents\Magenta\magenta-rt-v3\checkpoints\mrt2_small.safetensors" `
-    --resources "$env:USERPROFILE\Documents\Magenta\magenta-rt-v3\resources" `
-    --bits 4
+### 3. Run MRT3 Live Audio-to-Audio Accompaniment
+
+Download `mrt3_base.safetensors`, `spectrostream/encoder.safetensors`, and `musiccoca/` from Hugging Face (`google/magenta-realtime-3`), then jam live (use headphones):
+
+```bat
+python examples\windows\a2a_live_windows.py ^
+    --checkpoint "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\checkpoints\mrt3_base.safetensors" ^
+    --encoder-checkpoint "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\resources\spectrostream\encoder.safetensors" ^
+    --resources "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\resources" ^
+    --prompt "warm jazz bass" --role bass
 ```
-
-Then open **http://127.0.0.1:8765** in Edge/Chrome (or wrap it in a WebView2 window for Phase B).

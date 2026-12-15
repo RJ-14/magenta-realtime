@@ -80,7 +80,8 @@ class StreamingCausalConv2d(nn.Module):
     kT, kF = kernel_size
     dT, dF = dilation
     self.eff_kT = (kT - 1) * dT + 1
-    self.buf_T = self.eff_kT - 1
+    # Matches sequence_layers.Conv2D(time_padding='semicausal'): pad_left = eff_kT - sT.
+    self.buf_T = max(self.eff_kT - strides[0], 0)
 
     # Matches spectrostream/modeling.py:
     # pad_freq = max((kF - 1) * dF + 1 - sF, 0)
@@ -575,3 +576,285 @@ class SpectroStreamDecoder(nn.Module):
         istft_ola_buf=next_ola_buf,
     )
     return waveform, next_state
+
+
+# ---------------------------------------------------------------------------
+# Streaming SpectroStream Encoder (for MRT3 live audio-to-audio)
+# ---------------------------------------------------------------------------
+
+def _make_periodic_hann_window(frame_length: int) -> torch.Tensor:
+  n = np.arange(frame_length, dtype=np.float64)
+  win = (0.5 - 0.5 * np.cos(2.0 * np.pi * n / frame_length)).astype(np.float32)
+  return torch.from_numpy(win)
+
+
+class EncoderResidualUnit(nn.Module):
+  """Pre-activated causal encoder ResNet block (ELU->Conv3x3->ELU->ConvDownsample + AvgPool/Conv1x1)."""
+
+  def __init__(
+      self,
+      in_channels: int,
+      out_channels: int,
+      strides: tuple[int, int],
+      dilation: tuple[int, int] = (1, 1),
+  ):
+    super().__init__()
+    self.in_channels = in_channels
+    self.out_channels = out_channels
+    self.strides = strides
+    k_down = (max(3, 2 * strides[0]), max(3, 2 * strides[1]))
+
+    self.conv_3x3 = StreamingCausalConv2d(
+        in_channels, in_channels, kernel_size=(3, 3), strides=(1, 1), dilation=dilation
+    )
+    self.conv_down = StreamingCausalConv2d(
+        in_channels, out_channels, kernel_size=k_down, strides=strides
+    )
+    self.shortcut_conv: StreamingCausalConv2d | None = (
+        StreamingCausalConv2d(in_channels, out_channels, kernel_size=(1, 1), strides=(1, 1))
+        if in_channels != out_channels
+        else None
+    )
+
+  def init_state(
+      self,
+      batch_size: int,
+      in_freq_bins: int,
+      device: torch.device,
+      dtype: torch.dtype = torch.float32,
+  ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    s1 = self.conv_3x3.init_state(batch_size, in_freq_bins, device, dtype)
+    s2 = self.conv_down.init_state(batch_size, in_freq_bins, device, dtype)
+    return (s1, s2)
+
+  def step(
+      self,
+      x: torch.Tensor,
+      state: tuple[torch.Tensor | None, torch.Tensor | None],
+  ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, torch.Tensor | None]]:
+    s1, s2 = state
+    h = F.elu(x)
+    h, s1_next = self.conv_3x3.step(h, s1)
+    h = F.elu(h)
+    h, s2_next = self.conv_down.step(h, s2)
+
+    sc = x
+    if self.strides != (1, 1):
+      # AveragePooling2D with pool_size=strides, strides=strides (T is already multiple of sT)
+      sc = F.avg_pool2d(sc, kernel_size=self.strides, stride=self.strides)
+    if self.shortcut_conv is not None:
+      sc, _ = self.shortcut_conv.step(sc, None)
+    return h + sc, (s1_next, s2_next)
+
+
+class EncoderOutputConvs(nn.Module):
+  """SpectroStream encoder ``output_convs`` residual 1x1 projection."""
+
+  def __init__(self, in_channels: int, out_features: int):
+    super().__init__()
+    self.conv1x1_last = StreamingCausalConv2d(in_channels, out_features, (1, 1))
+    self.conv1x1_b1 = StreamingCausalConv2d(in_channels, in_channels, (1, 1))
+    self.conv1x1_b2 = StreamingCausalConv2d(in_channels, out_features, (1, 1))
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    body, _ = self.conv1x1_last.step(x, None)
+    sc = F.elu(x)
+    sc, _ = self.conv1x1_b1.step(sc, None)
+    sc = F.elu(sc)
+    sc, _ = self.conv1x1_b2.step(sc, None)
+    return body + sc
+
+
+@dataclasses.dataclass
+class SpectroStreamEncoderState:
+  """Fixed-shape streaming state for ``SpectroStreamEncoder``."""
+
+  stft_buf: torch.Tensor  # [B, 480, 2] previous tail samples for 50% overlap STFT
+  base_conv_state: torch.Tensor | None
+  parallel_states: list[tuple[torch.Tensor | None, torch.Tensor | None]]
+  delay_enc5: torch.Tensor  # [2*B, 128, 1, 10] Delay(1) before encoder_5
+  delay_enc6: torch.Tensor  # [B, 512, 1, 5] Delay(1) before encoder_6
+  enc6_state: tuple[torch.Tensor | None, torch.Tensor | None]
+  bottleneck_state: tuple[torch.Tensor | None, torch.Tensor | None]
+
+  def copy_(self, other: "SpectroStreamEncoderState") -> None:
+    def _cp(dst, src):
+      if dst is not None and src is not None:
+        dst.copy_(src)
+    self.stft_buf.copy_(other.stft_buf)
+    _cp(self.base_conv_state, other.base_conv_state)
+    for (da, db), (sa, sb) in zip(self.parallel_states, other.parallel_states):
+      _cp(da, sa)
+      _cp(db, sb)
+    self.delay_enc5.copy_(other.delay_enc5)
+    self.delay_enc6.copy_(other.delay_enc6)
+    _cp(self.enc6_state[0], other.enc6_state[0])
+    _cp(self.enc6_state[1], other.enc6_state[1])
+    _cp(self.bottleneck_state[0], other.bottleneck_state[0])
+    _cp(self.bottleneck_state[1], other.bottleneck_state[1])
+
+
+class SpectroStreamEncoder(nn.Module):
+  """Streaming 40 ms 48 kHz stereo STFT SpectroStream encoder + RVQ (for MRT3)."""
+
+  def __init__(
+      self,
+      num_quantizers: int = 64,
+      num_embeddings: int = 1024,
+      embedding_dim: int = 256,
+      encoded_truncation_level: int = 8,
+  ):
+    super().__init__()
+    self.num_quantizers = num_quantizers
+    self.num_embeddings = num_embeddings
+    self.embedding_dim = embedding_dim
+    self.encoded_truncation_level = encoded_truncation_level
+
+    self.frame_length = 960
+    self.frame_step = 480
+    self.fft_length = 960
+    self.register_buffer("stft_window", _make_periodic_hann_window(self.frame_length))
+
+    # Quantizer codebook [64, 1024, 256] (loaded from checkpoint soundstream/quantizer)
+    self.quantizer_embedding = nn.Parameter(
+        torch.zeros(num_quantizers, num_embeddings, embedding_dim, dtype=torch.float32)
+    )
+
+    # Parallel stereo blocks (channel_splits=2, channel_recombo_block=6)
+    self.base_conv_first = StreamingCausalConv2d(2, 32, kernel_size=(7, 7), strides=(1, 1))
+    self.parallel_blocks = nn.ModuleList([
+        EncoderResidualUnit(32, 64, strides=(1, 2)),    # encoder_0: F 480->240
+        EncoderResidualUnit(64, 64, strides=(1, 2)),    # encoder_1: F 240->120
+        EncoderResidualUnit(64, 128, strides=(1, 3)),   # encoder_2: F 120->40
+        EncoderResidualUnit(128, 128, strides=(1, 2)),  # encoder_3: F 40->20
+        EncoderResidualUnit(128, 128, strides=(1, 2)),  # encoder_4: F 20->10
+        EncoderResidualUnit(128, 256, strides=(2, 2)),  # encoder_5: T 4->2, F 10->5
+    ])
+    # Recombine 2 stereo groups: 256*2 = 512 -> encoder_6 (stride 2,1 -> 256)
+    self.encoder_6 = EncoderResidualUnit(512, 256, strides=(2, 1))
+    self.bottleneck = EncoderResidualUnit(256, 256, strides=(1, 1))
+    # 5 freq bins * 256 channels = 1280 -> 256
+    self.output_convs = EncoderOutputConvs(5 * 256, embedding_dim)
+
+  def init_state(
+      self,
+      batch_size: int,
+      device: torch.device,
+      dtype: torch.dtype = torch.float32,
+  ) -> SpectroStreamEncoderState:
+    pb = batch_size * 2
+    base_st = self.base_conv_first.init_state(pb, 480, device, dtype)
+    freq = 480
+    par_states = []
+    for blk in self.parallel_blocks:
+      par_states.append(blk.init_state(pb, freq, device, dtype))
+      freq //= blk.strides[1]
+    assert freq == 5
+    enc6_st = self.encoder_6.init_state(batch_size, 5, device, dtype)
+    bn_st = self.bottleneck.init_state(batch_size, 5, device, dtype)
+    stft_buf = torch.zeros(batch_size, self.frame_length - self.frame_step, 2, device=device, dtype=torch.float32)
+    delay_enc5 = torch.zeros(pb, 128, 1, 10, device=device, dtype=dtype)
+    delay_enc6 = torch.zeros(batch_size, 512, 1, 5, device=device, dtype=dtype)
+    return SpectroStreamEncoderState(
+        stft_buf=stft_buf,
+        base_conv_state=base_st,
+        parallel_states=par_states,
+        delay_enc5=delay_enc5,
+        delay_enc6=delay_enc6,
+        enc6_state=enc6_st,
+        bottleneck_state=bn_st,
+    )
+
+  def _stft_step(
+      self,
+      waveform: torch.Tensor,
+      stft_buf: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Streaming STFT on ``[B, 1920, 2]`` -> ``[B, 4, 480, 4]`` float32."""
+    # Concatenate previous 480 samples + incoming 1920 samples = 2400 samples -> 4 frames of 960 (hop 480)
+    wav_cat = torch.cat([stft_buf, waveform.to(torch.float32)], dim=1)  # [B, 2400, 2]
+    next_buf = wav_cat[:, -self.frame_step :, :]
+    frames = wav_cat.unfold(dimension=1, size=self.frame_length, step=self.frame_step)  # [B, 4, 2, 960]
+    frames = frames * self.stft_window.view(1, 1, 1, self.frame_length)
+    spec_c = torch.fft.rfft(frames, n=self.fft_length, dim=-1)  # [B, 4, 2, 481] complex64
+    spec_c = spec_c[..., :-1]  # keep_dc=True -> drop Nyquist bin -> [B, 4, 2, 480]
+    # View as real/imag pairs -> [B, 4, 2, 480, 2] -> [B, 4, 480, 4]
+    spec_ri = torch.view_as_real(spec_c).permute(0, 1, 3, 2, 4).reshape(waveform.shape[0], 4, 480, 4)
+    return spec_ri, next_buf
+
+  def embeddings_to_codes(self, emb: torch.Tensor, num_quantizers: int | None = None) -> torch.Tensor:
+    """Quantizes ``[B, 1, 256]`` -> ``[B, 1, Q]`` int32 RVQ codes."""
+    Q = num_quantizers or self.encoded_truncation_level
+    residual = emb.to(torch.float32)
+    codes = []
+    for i in range(Q):
+      cb = self.quantizer_embedding[i]  # [1024, 256]
+      cb_sq = (cb * cb).sum(dim=-1)     # [1024]
+      dist = (residual * residual).sum(dim=-1, keepdim=True) - 2.0 * torch.matmul(residual, cb.t()) + cb_sq
+      c_i = torch.argmin(dist, dim=-1)  # [B, 1]
+      q_i = F.embedding(c_i, cb)
+      residual = residual - q_i
+      codes.append(c_i.to(torch.int32))
+    return torch.stack(codes, dim=-1)
+
+  def encode_spec(
+      self,
+      spec: torch.Tensor,
+      state: SpectroStreamEncoderState,
+  ) -> tuple[torch.Tensor, SpectroStreamEncoderState]:
+    """Encodes ``spec`` ``[B, 4, 480, 4]`` -> embedding ``[B, 1, 256]``."""
+    B = spec.shape[0]
+    spec_nchw = spec.permute(0, 3, 1, 2).contiguous()  # [B, 4, 4, 480]
+    g0, g1 = spec_nchw.chunk(2, dim=1)
+    x = torch.cat([g0, g1], dim=0)  # [2*B, 2, 4, 480]
+
+    x, next_base_st = self.base_conv_first.step(x, state.base_conv_state)
+    next_par_states = []
+    next_delay_enc5 = state.delay_enc5
+    for idx, (blk, st) in enumerate(zip(self.parallel_blocks, state.parallel_states)):
+      if idx == 5:
+        # sl.Delay(length=1) right before encoder_5 (time_stride=2)
+        x_cat = torch.cat([state.delay_enc5, x], dim=2)
+        x = x_cat[:, :, :-1, :]
+        next_delay_enc5 = x_cat[:, :, -1:, :]
+      x, nst = blk.step(x, st)
+      next_par_states.append(nst)
+
+    # Recombine stereo groups: [2*B, 256, 2, 5] -> [B, 512, 2, 5]
+    x = torch.cat([x[:B], x[B:]], dim=1)
+    # sl.Delay(length=1) right before encoder_6 (time_stride=2)
+    x_cat6 = torch.cat([state.delay_enc6, x], dim=2)
+    x = x_cat6[:, :, :-1, :]
+    next_delay_enc6 = x_cat6[:, :, -1:, :]
+
+    x, next_enc6_st = self.encoder_6.step(x, state.enc6_state)      # [B, 256, 1, 5]
+    x, next_bn_st = self.bottleneck.step(x, state.bottleneck_state)  # [B, 256, 1, 5]
+
+    # Flatten (F, C) in sequence_layers [B, T, F, C] order -> [B, 1280, 1, 1]
+    x_tfc = x.permute(0, 2, 3, 1).contiguous().reshape(B, 1, 5 * 256)
+    x_in = x_tfc.transpose(1, 2).unsqueeze(-1)  # [B, 1280, 1, 1]
+    emb_nchw = self.output_convs(x_in)          # [B, 256, 1, 1]
+    emb = emb_nchw.squeeze(-1).transpose(1, 2)  # [B, 1, 256]
+
+    next_state = SpectroStreamEncoderState(
+        stft_buf=state.stft_buf,
+        base_conv_state=next_base_st,
+        parallel_states=next_par_states,
+        delay_enc5=next_delay_enc5,
+        delay_enc6=next_delay_enc6,
+        enc6_state=next_enc6_st,
+        bottleneck_state=next_bn_st,
+    )
+    return emb, next_state
+
+  def step(
+      self,
+      waveform: torch.Tensor,
+      state: SpectroStreamEncoderState,
+  ) -> tuple[torch.Tensor, SpectroStreamEncoderState]:
+    """Encodes 1 frame of stereo audio ``[B, 1920, 2]`` -> ``[B, 1, 8]`` int32 RVQ codes."""
+    spec, next_stft_buf = self._stft_step(waveform, state.stft_buf)  # [B, 4, 480, 4]
+    emb, next_state = self.encode_spec(spec, state)
+    next_state.stft_buf = next_stft_buf
+    codes = self.embeddings_to_codes(emb)  # [B, 1, 8]
+    return codes, next_state

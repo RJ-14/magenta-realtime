@@ -787,3 +787,169 @@ class TorchRealtimeEngine:
         self._left_level = min(1.0, left_rms * 2.5)
         self._right_level = min(1.0, right_rms * 2.5)
         self._last_waveform = ds
+
+
+# ---------------------------------------------------------------------------
+# MRT3 Audio-to-Audio (A2A) Live Accompaniment System
+# ---------------------------------------------------------------------------
+
+def build_mrt3_conditioning_frame(
+    input_configs: tuple[TokensConfig, ...],
+    musiccoca_tokens: list[int] | np.ndarray,
+    input_audio_tokens: list[int] | np.ndarray,
+    role: str | int | None = "bass",
+    cfg_musiccoca: float = 1.4,
+    cfg_audio: float = 0.6,
+    cfg_role: float = 3.6,
+    mask_tail_levels: int = MUSICCOCA_MASKED_TAIL_LEVELS,
+) -> np.ndarray:
+  """Builds the 24-channel int32 conditioning vector for a single MRT3 frame."""
+  from magenta_rt.config import INPUT_SPECTROSTREAM, ROLE, ROLE_NAMES
+
+  if role is None:
+    role_tok = -1
+  elif isinstance(role, int):
+    role_tok = role
+  else:
+    if role not in ROLE_NAMES:
+      raise ValueError(f"Unknown role {role!r}; expected one of {ROLE_NAMES}")
+    role_tok = ROLE_NAMES.index(role)
+
+  cfg_map = {
+      "musiccoca": cfg_musiccoca,
+      "audio": cfg_audio,
+      "role": cfg_role,
+  }
+
+  mc_toks = list(musiccoca_tokens[:MUSICCOCA_RVQ_LEVELS])
+  if len(mc_toks) < MUSICCOCA_RVQ_LEVELS:
+    mc_toks.extend([-1] * (MUSICCOCA_RVQ_LEVELS - len(mc_toks)))
+  if mask_tail_levels > 0:
+    cutoff = MUSICCOCA_RVQ_LEVELS - mask_tail_levels
+    for i in range(cutoff, MUSICCOCA_RVQ_LEVELS):
+      mc_toks[i] = -1
+
+  aud_toks = [int(v) for v in input_audio_tokens[:8]]
+  if len(aud_toks) < 8:
+    aud_toks.extend([-1] * (8 - len(aud_toks)))
+
+  cond_list: list[int] = []
+  offsets: list[int] = []
+  for cfg in input_configs:
+    n = cfg.rvq_truncation_level
+    offsets.extend([cfg.token_offset] * n)
+    if cfg.cfg_scale_keys is not None:
+      for sk in cfg.cfg_scale_keys:
+        val = cfg_map.get(sk, 1.0)
+        cond_list.append(
+            discretize_cfg(val, cfg.step, cfg.codebook_size - 1, cfg.cfg_min)
+        )
+    elif cfg.key == MUSICCOCA.key:
+      cond_list.extend(mc_toks[:n])
+    elif cfg.key == INPUT_SPECTROSTREAM.key:
+      cond_list.extend(aud_toks[:n])
+    elif cfg.key == ROLE.key:
+      cond_list.append(role_tok)
+    else:
+      cond_list.extend([-1] * n)
+
+  return (np.array(cond_list, dtype=np.int32) + np.array(offsets, dtype=np.int32))
+
+
+class MagentaRTA2ATorchSystem:
+  """Real-time MRT3 audio-to-audio accompaniment system on PyTorch / CUDA.
+
+  Encodes incoming 40 ms stereo audio frames with ``SpectroStreamEncoder`` into
+  8 RVQ tokens and runs ``mrt3_base`` Depthformer + ``SpectroStreamDecoder``
+  inside a CUDA Graph to generate synchronized 40 ms accompaniment frames.
+  """
+
+  def __init__(
+      self,
+      checkpoint: str | Path | None = None,
+      encoder_checkpoint: str | Path | None = None,
+      resources_dir: str | Path | None = None,
+      device: str | None = None,
+      bits: int | None = 4,
+      group_size: int | None = 64,
+      active_codebooks: int | None = 8,
+      use_cuda_graph: bool = True,
+  ):
+    from .load_weights import load_spectrostream_encoder_weights
+    from .spectrostream import SpectroStreamEncoder
+
+    self.device = torch.device(
+        device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    self.sampler = MagentaRTTorchSampler(
+        "mrt3_base", num_active_codebooks=active_codebooks
+    ).eval()
+    self.audio_encoder = SpectroStreamEncoder(encoded_truncation_level=8).eval()
+
+    if checkpoint is not None:
+      load_checkpoint_weights(
+          self.sampler.depthformer, self.sampler.spectrostream, checkpoint
+      )
+      # Share the loaded quantizer codebook with the encoder
+      with torch.no_grad():
+        self.audio_encoder.quantizer_embedding.copy_(
+            self.sampler.spectrostream.quantizer_embedding
+        )
+
+    if encoder_checkpoint is not None:
+      load_spectrostream_encoder_weights(self.audio_encoder, encoder_checkpoint)
+
+    self.sampler.to(self.device)
+    self.audio_encoder.to(self.device)
+    if bits is not None:
+      quantize_model(self.sampler.depthformer, bits=bits, group_size=group_size)
+
+    self.runner = CUDAGraphFrameRunner(
+        self.sampler.depthformer,
+        self.sampler.spectrostream,
+        batch_size=1,
+        device=self.device,
+        use_cuda_graph=use_cuda_graph,
+    )
+    self._enc_state = self.audio_encoder.init_state(1, self.device)
+    self.musiccoca = WindowsMusicCoCaWrapper(Path(resources_dir) if resources_dir else None)
+
+  def reset(self) -> None:
+    self.runner.reset_state()
+    self._enc_state = self.audio_encoder.init_state(1, self.device)
+
+  @torch.inference_mode()
+  def step_audio(
+      self,
+      input_block: np.ndarray,
+      musiccoca_tokens: list[int] | None = None,
+      role: str | None = "bass",
+      temperature: float = 1.0,
+      top_k: int = 30,
+      cfg_musiccoca: float = 1.4,
+      cfg_audio: float = 0.6,
+      cfg_role: float = 3.6,
+  ) -> np.ndarray:
+    """Processes one 40 ms input audio block ``[1920, 2]`` -> accompaniment ``[1920, 2]``."""
+    arr = np.asarray(input_block, dtype=np.float32)
+    if arr.ndim == 1:
+      arr = np.stack([arr, arr], axis=-1)
+    elif arr.shape[1] == 1:
+      arr = np.concatenate([arr, arr], axis=-1)
+
+    wav_t = torch.from_numpy(arr[None, :FRAME_SAMPLES, :2]).to(self.device)
+    codes_t, self._enc_state = self.audio_encoder.step(wav_t, self._enc_state)
+    in_tokens = codes_t[0, 0].cpu().numpy().tolist()
+
+    cond = build_mrt3_conditioning_frame(
+        self.sampler.config.input_configs,
+        musiccoca_tokens=musiccoca_tokens or list(DEFAULT_PIANO_MUSICCOCA_TOKENS),
+        input_audio_tokens=in_tokens,
+        role=role,
+        cfg_musiccoca=cfg_musiccoca,
+        cfg_audio=cfg_audio,
+        cfg_role=cfg_role,
+    )
+    cond_t = torch.from_numpy(cond.reshape(1, 1, -1))
+    out_t, _ = self.runner.step(cond_t, temperature=temperature, top_k=top_k)
+    return out_t[0].cpu().numpy()

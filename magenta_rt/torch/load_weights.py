@@ -327,6 +327,49 @@ def load_spectrostream_decoder_weights(
   return count
 
 
+def load_spectrostream_encoder_weights(
+    encoder,
+    encoder_checkpoint_path: str | Path,
+    quantizer_embedding: np.ndarray | None = None,
+) -> int:
+  """Loads JAX ``encoder.safetensors`` into ``SpectroStreamEncoder``."""
+  all_p = load_jax_safetensors_dict(encoder_checkpoint_path)
+  jenc = all_p["params"]["encoder"] if "params" in all_p and "encoder" in all_p["params"] else all_p
+  count = 0
+
+  if quantizer_embedding is not None:
+    count += _copy_tensor(encoder.quantizer_embedding, np.asarray(quantizer_embedding))
+
+  count += _load_conv2d(encoder.base_conv_first, _get_conv_dict(jenc, "base_conv_first"))
+
+  def _load_enc_block(blk, jb):
+    c = 0
+    c3 = next(k for k in jb if "conv2d_3x3" in k and "_a" not in k)
+    ca = next(k for k in jb if "_a" in k)
+    c += _load_conv2d(blk.conv_3x3, _get_conv_dict(jb, c3))
+    c += _load_conv2d(blk.conv_down, _get_conv_dict(jb, ca))
+    sc_key = next((k for k in jb if "shortcut" in k), None)
+    if sc_key is not None and blk.shortcut_conv is not None:
+      sc_conv_key = next(k for k in jb[sc_key] if "conv1x1" in k)
+      c += _load_conv2d(blk.shortcut_conv, _get_conv_dict(jb[sc_key], sc_conv_key))
+    return c
+
+  for i, blk in enumerate(encoder.parallel_blocks):
+    count += _load_enc_block(blk, jenc[f"encoder_{i}"])
+  count += _load_enc_block(encoder.encoder_6, jenc["encoder_6"])
+  count += _load_enc_block(encoder.bottleneck, jenc["bottleneck"])
+
+  jout = jenc["output_convs"]
+  count += _load_conv2d(encoder.output_convs.conv1x1_last, _get_conv_dict(jout, "conv1x1_last"))
+  count += _load_conv2d(
+      encoder.output_convs.conv1x1_b1, _get_conv_dict(jout["shortcut_layer"], "conv1x1_b1")
+  )
+  count += _load_conv2d(
+      encoder.output_convs.conv1x1_b2, _get_conv_dict(jout["shortcut_layer"], "conv1x1_b2")
+  )
+  return count
+
+
 def load_checkpoint_weights(
     depthformer: Depthformer,
     spectrostream: SpectroStreamDecoder,
