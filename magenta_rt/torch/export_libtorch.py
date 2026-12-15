@@ -206,16 +206,119 @@ class StatefulExportWrapper(nn.Module):
     return audio
 
 
+class StatefulA2AExportWrapper(StatefulExportWrapper):
+  """Wraps MRT3 SpectroStreamEncoder + Depthformer + SpectroStreamDecoder in one TorchScript module.
+
+  Signature of ``forward``:
+    - ``input_waveform``: ``[1, 1920, 2]`` float32 stereo @ 48 kHz
+    - ``cond_tokens``:    ``[1, 1, 24]`` int32 (audio slice [12:20] overwritten on GPU)
+    - ``temperature``:    ``[1]`` float32
+    - ``top_k``:          ``[1]`` int32
+    - ``gumbel_noise``:   ``[Q, 1, 1, 1024]`` float32
+  Returns:
+    - ``audio``: ``[1, 1920, 2]`` float32 stereo @ 48 kHz
+  """
+
+  def __init__(
+      self,
+      sampler: MagentaRTTorchSampler,
+      audio_encoder,
+      device: torch.device,
+  ):
+    super().__init__(sampler, device)
+    self.audio_encoder = audio_encoder
+
+    from magenta_rt.config import INPUT_SPECTROSTREAM
+    self._audio_start = 12
+    self._audio_end = 20
+    self._audio_offset = 7
+    cursor = 0
+    for cfg in sampler.config.input_configs:
+      n = cfg.rvq_truncation_level
+      if cfg.key == INPUT_SPECTROSTREAM.key:
+        self._audio_start = cursor
+        self._audio_end = cursor + n
+        self._audio_offset = cfg.token_offset
+        break
+      cursor += n
+
+    enc_st = self.audio_encoder.init_state(1, device)
+    self.register_buffer("state_enc_stft_buf", enc_st.stft_buf)
+    self._reg_opt("state_enc_base", enc_st.base_conv_state)
+    self._num_enc_par = len(enc_st.parallel_states)
+    for i, (s0, s1) in enumerate(enc_st.parallel_states):
+      self._reg_opt(f"state_enc_par_{i}_0", s0)
+      self._reg_opt(f"state_enc_par_{i}_1", s1)
+    self.register_buffer("state_enc_delay5", enc_st.delay_enc5)
+    self.register_buffer("state_enc_delay6", enc_st.delay_enc6)
+    self._reg_opt("state_enc_6_0", enc_st.enc6_state[0])
+    self._reg_opt("state_enc_6_1", enc_st.enc6_state[1])
+    self._reg_opt("state_enc_bn_0", enc_st.bottleneck_state[0])
+    self._reg_opt("state_enc_bn_1", enc_st.bottleneck_state[1])
+
+  def _build_enc_state(self):
+    from magenta_rt.torch.spectrostream import SpectroStreamEncoderState
+
+    par = [
+        (self._get_opt(f"state_enc_par_{i}_0"), self._get_opt(f"state_enc_par_{i}_1"))
+        for i in range(self._num_enc_par)
+    ]
+    return SpectroStreamEncoderState(
+        stft_buf=self.state_enc_stft_buf,
+        base_conv_state=self._get_opt("state_enc_base"),
+        parallel_states=par,
+        delay_enc5=self.state_enc_delay5,
+        delay_enc6=self.state_enc_delay6,
+        enc6_state=(self._get_opt("state_enc_6_0"), self._get_opt("state_enc_6_1")),
+        bottleneck_state=(self._get_opt("state_enc_bn_0"), self._get_opt("state_enc_bn_1")),
+    )
+
+  def forward(
+      self,
+      input_waveform: torch.Tensor,
+      cond_tokens: torch.Tensor,
+      temperature: torch.Tensor,
+      top_k: torch.Tensor,
+      gumbel_noise: torch.Tensor,
+  ) -> torch.Tensor:
+    enc_st = self._build_enc_state()
+    in_codes, next_enc = self.audio_encoder.step(input_waveform, enc_st)
+
+    self.state_enc_stft_buf.copy_(next_enc.stft_buf)
+    self._copy_opt("state_enc_base", next_enc.base_conv_state)
+    for i, (s0, s1) in enumerate(next_enc.parallel_states):
+      self._copy_opt(f"state_enc_par_{i}_0", s0)
+      self._copy_opt(f"state_enc_par_{i}_1", s1)
+    self.state_enc_delay5.copy_(next_enc.delay_enc5)
+    self.state_enc_delay6.copy_(next_enc.delay_enc6)
+    self._copy_opt("state_enc_6_0", next_enc.enc6_state[0])
+    self._copy_opt("state_enc_6_1", next_enc.enc6_state[1])
+    self._copy_opt("state_enc_bn_0", next_enc.bottleneck_state[0])
+    self._copy_opt("state_enc_bn_1", next_enc.bottleneck_state[1])
+
+    in_tokens = in_codes + self._audio_offset
+    full_cond = torch.cat(
+        [
+            cond_tokens[:, :, : self._audio_start],
+            in_tokens,
+            cond_tokens[:, :, self._audio_end :],
+        ],
+        dim=2,
+    )
+    return super().forward(full_cond, temperature, top_k, gumbel_noise)
+
+
 def export_torchscript(
     model_name: str,
     output_path: str | Path,
     checkpoint_path: str | Path | None = None,
+    encoder_checkpoint_path: str | Path | None = None,
     bits: int | None = 4,
     group_size: int | None = None,
     active_codebooks: int | None = None,
     device_str: str | None = None,
 ) -> Path:
-  """Exports a quantized Magenta RealTime model to a TorchScript ``.pt`` file."""
+  """Exports a quantized Magenta RealTime model (MRT2 or MRT3) to TorchScript ``.pt``."""
   device = torch.device(
       device_str if device_str else ("cuda" if torch.cuda.is_available() else "cpu")
   )
@@ -230,8 +333,6 @@ def export_torchscript(
   if bits is not None:
     quantize_model(sampler.depthformer, bits=bits, group_size=group_size)
 
-  wrapper = StatefulExportWrapper(sampler, device).eval()
-
   num_in_ch = sampler.config.input_num_channels
   num_q = sampler.config.num_codebooks
   cb_size = sampler.config.codebook_size
@@ -241,10 +342,29 @@ def export_torchscript(
   example_topk = torch.tensor([50], device=device, dtype=torch.int32)
   example_gumbel = torch.zeros((num_q, 1, 1, cb_size), device=device, dtype=torch.float32)
 
+  if model_name == "mrt3_base":
+    from magenta_rt.torch.load_weights import load_spectrostream_encoder_weights
+    from magenta_rt.torch.spectrostream import SpectroStreamEncoder
+
+    audio_encoder = SpectroStreamEncoder(encoded_truncation_level=8).eval()
+    with torch.no_grad():
+      audio_encoder.quantizer_embedding.copy_(
+          sampler.spectrostream.quantizer_embedding.detach().cpu()
+      )
+    if encoder_checkpoint_path is not None:
+      load_spectrostream_encoder_weights(audio_encoder, encoder_checkpoint_path)
+    audio_encoder.to(device)
+    wrapper = StatefulA2AExportWrapper(sampler, audio_encoder, device).eval()
+    example_wav = torch.zeros((1, 1920, 2), device=device, dtype=torch.float32)
+    trace_inputs = (example_wav, example_cond, example_temp, example_topk, example_gumbel)
+  else:
+    wrapper = StatefulExportWrapper(sampler, device).eval()
+    trace_inputs = (example_cond, example_temp, example_topk, example_gumbel)
+
   with torch.inference_mode():
     traced = torch.jit.trace(
         wrapper,
-        (example_cond, example_temp, example_topk, example_gumbel),
+        trace_inputs,
         check_trace=False,
     )
     # Reset all state_* buffers back to clean initial state before saving.
@@ -263,9 +383,10 @@ def export_torchscript(
 
 
 def main() -> None:
-  parser = argparse.ArgumentParser(description="Export Magenta RealTime to TorchScript (.pt) for Phase B C++ host")
+  parser = argparse.ArgumentParser(description="Export Magenta RealTime (MRT2/MRT3) to TorchScript (.pt) for Phase B C++ host")
   parser.add_argument("--model", default="mrt2_small", choices=["mrt2_tiny", "mrt2_small", "mrt2_base", "mrt3_base"])
   parser.add_argument("--checkpoint", type=str, default=None)
+  parser.add_argument("--encoder-checkpoint", type=str, default=None, help="Path to spectrostream encoder.safetensors (for mrt3_base)")
   parser.add_argument("--bits", type=int, default=4, choices=[0, 4, 8])
   parser.add_argument("--group-size", type=int, default=None)
   parser.add_argument("--active-codebooks", type=int, default=None)
@@ -277,6 +398,7 @@ def main() -> None:
       model_name=args.model,
       output_path=args.output,
       checkpoint_path=args.checkpoint,
+      encoder_checkpoint_path=args.encoder_checkpoint,
       bits=None if args.bits == 0 else args.bits,
       group_size=args.group_size,
       active_codebooks=args.active_codebooks,

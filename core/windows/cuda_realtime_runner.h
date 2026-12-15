@@ -42,6 +42,7 @@ inline constexpr std::size_t kSampleRate = 48000;
 inline constexpr std::size_t kFrameSamples = 1920;  // 40 ms @ 48 kHz (25 Hz)
 inline constexpr std::size_t kRingCapacity = magentart::core::RingBuffer::kCapacity;
 inline constexpr std::size_t kMrt2CondChannels = 144;
+inline constexpr std::size_t kMrt3CondChannels = 24;
 
 struct RunnerMetrics {
   float frame_ms = 0.0f;
@@ -61,9 +62,12 @@ class CudaRealtimeRunner {
   CudaRealtimeRunner(const CudaRealtimeRunner&) = delete;
   CudaRealtimeRunner& operator=(const CudaRealtimeRunner&) = delete;
 
-  /// Load an exported TorchScript (.pt) model onto CUDA and capture CUDA Graph.
+  /// Load an exported TorchScript (.pt) model (MRT2 or MRT3) onto CUDA and capture CUDA Graph.
   /// If `model_pt_path` is empty, runs in dry-run test-tone mode.
   bool load_model(const std::string& model_pt_path, bool use_cuda_graph = true);
+
+  /// True when the loaded `.pt` is an MRT3 audio-to-audio model (includes SpectroStreamEncoder).
+  bool is_a2a() const { return is_a2a_.load(std::memory_order_relaxed); }
 
   void start();
   void stop();
@@ -76,6 +80,9 @@ class CudaRealtimeRunner {
   /// Thread-safe parameter setter matching MRT2 UI ParamIndex.
   void set_param(int index, float value);
 
+  /// Set MRT3 accompaniment role index (0..8 matching ROLE_NAMES, or -1 for unconditioned).
+  void set_role(int role_index) { role_index_.store(role_index, std::memory_order_relaxed); }
+
   /// Thread-safe MusicCoCa 12-level RVQ token update.
   void set_musiccoca_tokens(const std::array<int, 12>& tokens);
 
@@ -85,6 +92,12 @@ class CudaRealtimeRunner {
 
   /// Lock-free audio-thread read (called from WASAPI render loop).
   void read_audio_interleaved(float* out_interleaved, std::size_t num_frames);
+
+  /// Lock-free audio-thread write for MRT3 live input (called from WASAPI capture loop).
+  void write_input_audio_interleaved(const float* in_interleaved, std::size_t num_frames);
+
+  /// Triggers background download + TorchScript export via `.venv` python.
+  void download_model_async(const std::string& model_name);
 
   /// Run a synchronous C++ benchmark of `steps` frames (for CLI verification).
   void benchmark(int steps = 100);
@@ -98,15 +111,20 @@ class CudaRealtimeRunner {
  private:
   void inference_loop();
   void build_conditioning(int32_t* out_144, bool& any_note, int& active_pitch);
+  void build_mrt3_conditioning(int32_t* out_24);
 
   struct Impl;
   std::unique_ptr<Impl> impl_;
 
   magentart::core::RingBuffer ring_l_;
   magentart::core::RingBuffer ring_r_;
+  magentart::core::RingBuffer in_ring_l_;
+  magentart::core::RingBuffer in_ring_r_;
   magentart::core::MidiNoteTracker midi_tracker_;
 
   std::string model_name_ = "dry-run";
+  std::atomic<bool> is_a2a_{false};
+  std::atomic<int> role_index_{0};  // 0 = bass
   mutable std::mutex mc_mutex_;
   std::array<int, 12> musiccoca_tokens_{
       325, 98, 979, 657, 802, 453, 475, 622, 729, 934, 567, 782};
@@ -115,12 +133,14 @@ class CudaRealtimeRunner {
   std::atomic<bool> playing_{false};
   std::atomic<bool> reset_requested_{false};
 
-  // Atomic MRT2 parameters
+  // Atomic MRT2/MRT3 parameters
   std::atomic<float> temperature_{1.1f};
   std::atomic<int> top_k_{50};
   std::atomic<float> cfg_musiccoca_{1.6f};
   std::atomic<float> cfg_notes_{2.4f};
   std::atomic<float> cfg_drums_{4.0f};
+  std::atomic<float> cfg_audio_{0.6f};
+  std::atomic<float> cfg_role_{3.6f};
   std::atomic<float> volume_db_{0.0f};
   std::atomic<bool> mute_{false};
   std::atomic<bool> drumless_{false};

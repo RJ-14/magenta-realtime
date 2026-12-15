@@ -36,7 +36,13 @@ import hashlib
 import pathlib
 from typing import Any, List, Optional
 
-from ai_edge_litert.interpreter import Interpreter
+try:
+  from ai_edge_litert.interpreter import Interpreter
+except ImportError:
+  try:
+    from tflite_runtime.interpreter import Interpreter
+  except ImportError:
+    from tensorflow.lite.python.interpreter import Interpreter
 import numpy as np
 import sentencepiece
 from typing_extensions import TypeAlias

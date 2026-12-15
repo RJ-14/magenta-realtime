@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -83,10 +85,14 @@ struct CudaRealtimeRunner::Impl {
 #ifdef MAGENTART_WITH_LIBTORCH
   torch::jit::script::Module module;
   bool model_loaded = false;
+  bool is_a2a = false;
   bool graph_captured = false;
+  std::size_t cond_channels = kMrt2CondChannels;
   torch::Device device{torch::kCUDA};
 
   // Static GPU buffers for CUDA Graph replay
+  torch::Tensor audio_in_cpu;
+  torch::Tensor audio_in_buf;
   torch::Tensor cond_cpu;
   torch::Tensor cond_buf;
   torch::Tensor temp_buf;
@@ -107,9 +113,30 @@ struct CudaRealtimeRunner::Impl {
     }
   }
 
-  void run_step(const int32_t* cond_144, float temp, int topk, float* out_l, float* out_r) {
+  torch::Tensor forward_once() {
+    if (is_a2a) {
+      return module.forward({audio_in_buf, cond_buf, temp_buf, topk_buf, gumbel_buf}).toTensor();
+    }
+    return module.forward({cond_buf, temp_buf, topk_buf, gumbel_buf}).toTensor();
+  }
+
+  void run_step(const int32_t* cond, const float* in_l, const float* in_r,
+                float temp, int topk, float* out_l, float* out_r) {
     torch::NoGradGuard no_grad;
-    std::memcpy(cond_cpu.data_ptr<int32_t>(), cond_144, kMrt2CondChannels * sizeof(int32_t));
+    if (is_a2a) {
+      float* dst = audio_in_cpu.data_ptr<float>();
+      if (in_l && in_r) {
+        for (std::size_t i = 0; i < kFrameSamples; ++i) {
+          dst[i * 2 + 0] = in_l[i];
+          dst[i * 2 + 1] = in_r[i];
+        }
+      } else {
+        std::memset(dst, 0, kFrameSamples * 2 * sizeof(float));
+      }
+      audio_in_buf.copy_(audio_in_cpu, /*non_blocking=*/true);
+    }
+
+    std::memcpy(cond_cpu.data_ptr<int32_t>(), cond, cond_channels * sizeof(int32_t));
     cond_buf.copy_(cond_cpu, /*non_blocking=*/true);
     temp_buf.fill_(temp);
     topk_buf.fill_(topk);
@@ -121,7 +148,7 @@ struct CudaRealtimeRunner::Impl {
     if (graph_captured && graph) {
       graph->replay();
     } else {
-      auto out = module.forward({cond_buf, temp_buf, topk_buf, gumbel_buf}).toTensor();
+      auto out = forward_once();
       audio_out.copy_(out);
     }
 
@@ -137,6 +164,7 @@ struct CudaRealtimeRunner::Impl {
   }
 #else
   bool model_loaded = false;
+  bool is_a2a = false;
 #endif
   double test_phase = 0.0;
 };
@@ -144,6 +172,8 @@ struct CudaRealtimeRunner::Impl {
 CudaRealtimeRunner::CudaRealtimeRunner() : impl_(std::make_unique<Impl>()) {
   ring_l_.set_virtual_capacity(kRingCapacity);
   ring_r_.set_virtual_capacity(kRingCapacity);
+  in_ring_l_.set_virtual_capacity(kRingCapacity);
+  in_ring_r_.set_virtual_capacity(kRingCapacity);
 }
 
 CudaRealtimeRunner::~CudaRealtimeRunner() { stop(); }
@@ -152,6 +182,7 @@ bool CudaRealtimeRunner::load_model(const std::string& model_pt_path,
                                     bool use_cuda_graph) {
   if (model_pt_path.empty()) {
     model_name_ = "dry-run";
+    is_a2a_.store(false, std::memory_order_relaxed);
     std::cout << "[CudaRealtimeRunner] No .pt model supplied; running in "
                  "WASAPI/MIDI dry-run mode.\n";
     return true;
@@ -164,13 +195,28 @@ bool CudaRealtimeRunner::load_model(const std::string& model_pt_path,
     impl_->model_loaded = true;
     model_name_ = model_pt_path;
 
+    // Auto-detect MRT3 A2A TorchScript model by presence of encoder state buffer.
+    impl_->is_a2a = false;
+    for (const auto& item : impl_->module.named_buffers()) {
+      if (item.name == "state_enc_stft_buf") {
+        impl_->is_a2a = true;
+        break;
+      }
+    }
+    is_a2a_.store(impl_->is_a2a, std::memory_order_relaxed);
+    impl_->cond_channels = impl_->is_a2a ? kMrt3CondChannels : kMrt2CondChannels;
+
     auto dev_opts_f32 = torch::TensorOptions().device(impl_->device).dtype(torch::kFloat32);
     auto dev_opts_i32 = torch::TensorOptions().device(impl_->device).dtype(torch::kInt32);
     auto pin_opts_i32 = torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt32).pinned_memory(impl_->device.is_cuda());
     auto pin_opts_f32 = torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32).pinned_memory(impl_->device.is_cuda());
 
-    impl_->cond_cpu = torch::zeros({1, 1, static_cast<int64_t>(kMrt2CondChannels)}, pin_opts_i32);
-    impl_->cond_buf = torch::zeros({1, 1, static_cast<int64_t>(kMrt2CondChannels)}, dev_opts_i32);
+    if (impl_->is_a2a) {
+      impl_->audio_in_cpu = torch::zeros({1, static_cast<int64_t>(kFrameSamples), 2}, pin_opts_f32);
+      impl_->audio_in_buf = torch::zeros({1, static_cast<int64_t>(kFrameSamples), 2}, dev_opts_f32);
+    }
+    impl_->cond_cpu = torch::zeros({1, 1, static_cast<int64_t>(impl_->cond_channels)}, pin_opts_i32);
+    impl_->cond_buf = torch::zeros({1, 1, static_cast<int64_t>(impl_->cond_channels)}, dev_opts_i32);
     impl_->temp_buf = torch::full({1}, 1.1f, dev_opts_f32);
     impl_->topk_buf = torch::full({1}, 50, dev_opts_i32);
     impl_->gumbel_buf = torch::zeros({12, 1, 1, 1024}, dev_opts_f32);
@@ -183,7 +229,7 @@ bool CudaRealtimeRunner::load_model(const std::string& model_pt_path,
       c10::cuda::CUDAStreamGuard guard(capture_stream);
       // Warmup
       for (int i = 0; i < 3; ++i) {
-        auto out = impl_->module.forward({impl_->cond_buf, impl_->temp_buf, impl_->topk_buf, impl_->gumbel_buf}).toTensor();
+        auto out = impl_->forward_once();
         impl_->audio_out.copy_(out);
       }
       cudaStreamSynchronize(capture_stream.stream());
@@ -191,13 +237,14 @@ bool CudaRealtimeRunner::load_model(const std::string& model_pt_path,
 
       impl_->graph = std::make_unique<at::cuda::CUDAGraph>();
       impl_->graph->capture_begin();
-      auto out = impl_->module.forward({impl_->cond_buf, impl_->temp_buf, impl_->topk_buf, impl_->gumbel_buf}).toTensor();
+      auto out = impl_->forward_once();
       impl_->audio_out.copy_(out);
       impl_->graph->capture_end();
       cudaStreamSynchronize(capture_stream.stream());
       impl_->reset_buffers();
       impl_->graph_captured = true;
-      std::cout << "[CudaRealtimeRunner] Captured C++ CUDA Graph for "
+      std::cout << "[CudaRealtimeRunner] Captured C++ CUDA Graph ("
+                << (impl_->is_a2a ? "MRT3 A2A" : "MRT2") << ") for "
                 << model_pt_path << "\n";
     } else {
       std::cout << "[CudaRealtimeRunner] Loaded TorchScript model (eager): "
@@ -351,12 +398,69 @@ void CudaRealtimeRunner::read_audio_interleaved(float* out_interleaved,
   }
 }
 
+void CudaRealtimeRunner::write_input_audio_interleaved(
+    const float* in_interleaved, std::size_t num_frames) {
+  float tmp_l[512];
+  float tmp_r[512];
+  std::size_t done = 0;
+  while (done < num_frames) {
+    const std::size_t chunk = std::min<std::size_t>(512, num_frames - done);
+    for (std::size_t i = 0; i < chunk; ++i) {
+      tmp_l[i] = in_interleaved[(done + i) * 2 + 0];
+      tmp_r[i] = in_interleaved[(done + i) * 2 + 1];
+    }
+    in_ring_l_.write(tmp_l, chunk);
+    in_ring_r_.write(tmp_r, chunk);
+    done += chunk;
+  }
+}
+
+void CudaRealtimeRunner::build_mrt3_conditioning(int32_t* out_24) {
+  // Layout matches mrt3_base input_configs:
+  // [0..11]  MUSICCOCA (12 channels, last 4 masked to -1, offset = 7)
+  // [12..19] INPUT_SPECTROSTREAM (8 channels, overwritten on GPU inside model)
+  // [20]     ROLE (1 channel, offset = 7)
+  // [21]     CFG_CONDITIONING_A2A_MUSICCOCA_M1TO4 (min=-1, step=0.2, max_bin=25, offset=7)
+  // [22]     CFG_CONDITIONING_A2A_AUDIO_0TO2      (min=0,  step=0.2, max_bin=10, offset=7)
+  // [23]     CFG_CONDITIONING_A2A_ROLE_M1TO4      (min=-1, step=0.2, max_bin=25, offset=7)
+  constexpr int32_t kTokOffset = 7;
+  std::array<int, 12> mc{};
+  {
+    std::lock_guard<std::mutex> lk(mc_mutex_);
+    mc = musiccoca_tokens_;
+  }
+  for (int i = 0; i < 8; ++i) out_24[i] = mc[i] + kTokOffset;
+  for (int i = 8; i < 12; ++i) out_24[i] = -1 + kTokOffset;
+  for (int i = 12; i < 20; ++i) out_24[i] = kTokOffset;
+  out_24[20] = role_index_.load(std::memory_order_relaxed) + kTokOffset;
+  out_24[21] = discretize_cfg(cfg_musiccoca_.load(std::memory_order_relaxed), 0.2f, 25, -1.0f) + kTokOffset;
+  out_24[22] = discretize_cfg(cfg_audio_.load(std::memory_order_relaxed), 0.2f, 10, 0.0f) + kTokOffset;
+  out_24[23] = discretize_cfg(cfg_role_.load(std::memory_order_relaxed), 0.2f, 25, -1.0f) + kTokOffset;
+}
+
+void CudaRealtimeRunner::download_model_async(const std::string& model_name) {
+  std::thread([model_name]() {
+    std::string py = std::filesystem::exists(".venv/Scripts/python.exe")
+                         ? ".venv\\Scripts\\python.exe"
+                         : "python";
+    std::string cmd = py + " -m magenta_rt.torch.download " + model_name + " --export";
+    std::cout << "[Download] Starting: " << cmd << "\n";
+    int rc = std::system(cmd.c_str());
+    std::cout << "[Download] Finished (" << model_name << ") rc=" << rc << "\n";
+  }).detach();
+}
+
 void CudaRealtimeRunner::benchmark(int steps) {
   std::vector<float> buf_l(kFrameSamples), buf_r(kFrameSamples);
+  std::vector<float> in_l(kFrameSamples, 0.0f), in_r(kFrameSamples, 0.0f);
   int32_t cond[kMrt2CondChannels];
   bool any_note = false;
   int pitch = 60;
-  build_conditioning(cond, any_note, pitch);
+  if (is_a2a()) {
+    build_mrt3_conditioning(cond);
+  } else {
+    build_conditioning(cond, any_note, pitch);
+  }
 
   std::vector<double> times;
   times.reserve(steps);
@@ -364,7 +468,8 @@ void CudaRealtimeRunner::benchmark(int steps) {
     const auto t0 = std::chrono::steady_clock::now();
 #ifdef MAGENTART_WITH_LIBTORCH
     if (impl_->model_loaded) {
-      impl_->run_step(cond, temperature_.load(), top_k_.load(), buf_l.data(), buf_r.data());
+      impl_->run_step(cond, in_l.data(), in_r.data(),
+                      temperature_.load(), top_k_.load(), buf_l.data(), buf_r.data());
     }
 #endif
     const auto t1 = std::chrono::steady_clock::now();
@@ -378,7 +483,8 @@ void CudaRealtimeRunner::benchmark(int steps) {
   const double p95 = times[static_cast<std::size_t>(times.size() * 0.95)];
   const double p99 = times[static_cast<std::size_t>(times.size() * 0.99)];
   std::cout << std::fixed << std::setprecision(2)
-            << "C++ LibTorch Benchmark (" << steps << " frames):\n"
+            << "C++ LibTorch Benchmark (" << (is_a2a() ? "MRT3 A2A" : "MRT2")
+            << ", " << steps << " frames):\n"
             << "  Mean: " << mean << " ms (RTF = " << (mean / 40.0) << "x)\n"
             << "  P50:  " << p50 << " ms | P95: " << p95 << " ms | P99: " << p99 << " ms\n"
             << "  Status: " << (p95 < 40.0 ? "REAL-TIME OK (< 40.0 ms)" : "BELOW REAL-TIME") << "\n";
@@ -402,6 +508,7 @@ std::string CudaRealtimeRunner::get_ui_state_json() const {
   os << std::fixed << std::setprecision(3)
      << "{\"isPlaying\":" << (is_playing() ? "true" : "false")
      << ",\"modelName\":\"" << model_name_ << "\""
+     << ",\"isA2A\":" << (is_a2a() ? "true" : "false")
      << ",\"metrics\":{"
      << "\"generationRtf\":" << m.generation_rtf
      << ",\"frameMs\":" << m.frame_ms
@@ -450,12 +557,19 @@ void CudaRealtimeRunner::handle_ui_message_json(const std::string& json_msg) {
     }
   } else if (type == "resetModel") {
     reset_model();
+  } else if (type == "downloadModel") {
+    std::string name;
+    if (extract_json_string(json_msg, "name", name) && !name.empty()) {
+      download_model_async(name);
+    }
   }
 }
 
 void CudaRealtimeRunner::inference_loop() {
   std::vector<float> buf_l(kFrameSamples, 0.0f);
   std::vector<float> buf_r(kFrameSamples, 0.0f);
+  std::vector<float> in_l(kFrameSamples, 0.0f);
+  std::vector<float> in_r(kFrameSamples, 0.0f);
   int32_t cond[kMrt2CondChannels];
   const std::size_t target_fill = kFrameSamples * 3;
 
@@ -470,20 +584,34 @@ void CudaRealtimeRunner::inference_loop() {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
       continue;
     }
-    if (ring_l_.available() >= target_fill || ring_l_.free_space() < kFrameSamples) {
+
+    const bool a2a = is_a2a();
+    if (a2a) {
+      if (in_ring_l_.available() < kFrameSamples) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+      in_ring_l_.read(in_l.data(), kFrameSamples);
+      in_ring_r_.read(in_r.data(), kFrameSamples);
+    } else if (ring_l_.available() >= target_fill || ring_l_.free_space() < kFrameSamples) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
       continue;
     }
 
     bool any_note = false;
     int active_pitch = 60;
-    build_conditioning(cond, any_note, active_pitch);
+    if (a2a) {
+      build_mrt3_conditioning(cond);
+    } else {
+      build_conditioning(cond, any_note, active_pitch);
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
 
     if (impl_->model_loaded) {
 #ifdef MAGENTART_WITH_LIBTORCH
-      impl_->run_step(cond, temperature_.load(std::memory_order_relaxed),
+      impl_->run_step(cond, a2a ? in_l.data() : nullptr, a2a ? in_r.data() : nullptr,
+                      temperature_.load(std::memory_order_relaxed),
                       top_k_.load(std::memory_order_relaxed),
                       buf_l.data(), buf_r.data());
 #endif

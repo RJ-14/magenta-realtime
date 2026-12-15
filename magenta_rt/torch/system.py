@@ -639,7 +639,66 @@ class TorchRealtimeEngine:
     else:
       self.midi_tracker.note_off(note)
 
+  def download_model_async(self, name: str) -> None:
+    """Downloads a model checkpoint + MusicCoCa from Hugging Face in the background."""
+    from .download import download_model, get_resources_dir
+
+    def _worker():
+      self._download_progress = {"name": name, "progress": 0.01, "status": "Starting download..."}
+      try:
+        def _cb(frac: float, msg: str):
+          self._download_progress = {"name": name, "progress": round(float(frac), 3), "status": msg}
+        ckpt = download_model(name, progress_cb=_cb)
+        # Reload MusicCoCa in case resources were just downloaded
+        if not self.musiccoca.available:
+          self.musiccoca = WindowsMusicCoCaWrapper(get_resources_dir())
+        self._download_progress = None
+        logger.info("Downloaded %s to %s", name, ckpt)
+      except Exception as e:
+        logger.error("Failed to download %s: %s", name, e)
+        self._download_progress = {"name": name, "progress": 0.0, "status": f"Error: {e}"}
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+  def select_model_async(self, name: str) -> None:
+    """Hot-swaps the active MRT2 model to a locally downloaded checkpoint."""
+    from .download import get_checkpoint_path
+
+    if name not in ("mrt2_small", "mrt2_base", "mrt2_tiny"):
+      logger.warning("select_model: unsupported MRT2 model %r", name)
+      return
+
+    def _worker():
+      ckpt = get_checkpoint_path(name)
+      ckpt_arg = ckpt if ckpt.exists() else None
+      was_playing = self._playing
+      self._playing = False
+      try:
+        is_base = (name == "mrt2_base")
+        new_sys = MagentaRTTorchSystem(
+            size=name,
+            checkpoint=ckpt_arg,
+            device=str(self.system.device),
+            bits=self.bits,
+            group_size=64 if is_base else (self.group_size or 32),
+            use_cuda_graph=self.use_cuda_graph,
+            num_active_codebooks=8 if is_base else None,
+        )
+        self.ring_buffer.clear()
+        self.system = new_sys
+        self.model_name = name
+        self.checkpoint_path = ckpt_arg
+        logger.info("Switched active model to %s", name)
+      except Exception as e:
+        logger.error("Failed to switch model to %s: %s", name, e)
+      finally:
+        self._playing = was_playing
+
+    threading.Thread(target=_worker, daemon=True).start()
+
   def get_ui_state(self) -> dict[str, Any]:
+    from .download import get_download_root, list_local_checkpoints
+
     with self._params_lock:
       p = dataclasses.replace(self.params)
       prompts = [dict(x) for x in self._prompts]
@@ -657,11 +716,18 @@ class TorchRealtimeEngine:
       }
       waveform = list(self._last_waveform)
 
+    local_models = list_local_checkpoints()
+    if self.model_name not in local_models:
+      local_models = sorted(set(local_models + [self.model_name]))
+
     return {
         "isPlaying": self._playing,
         "modelName": self.model_name,
         "textPrompts": prompts,
-        "localModels": [self.model_name],
+        "localModels": local_models,
+        "availableModels": ["mrt2_small", "mrt2_base"],
+        "downloadProgress": getattr(self, "_download_progress", None),
+        "downloadPath": str(get_download_root()),
         "activeNotes": self.midi_tracker.active_notes(),
         "metrics": metrics,
         "waveform": waveform,

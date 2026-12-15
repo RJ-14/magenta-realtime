@@ -17,18 +17,34 @@
 ///
 /// Usage:
 ///   MagentaRTWindows.exe [model.pt] [--bench 100] [--headless] [--ui-dir path/to/dist]
+///                        [--role bass] [--download mrt2_small|mrt2_base|mrt3_base]
 
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "cuda_realtime_runner.h"
 #include "wasapi_audio.h"
 #include "webview_host.h"
 #include "winmm_midi.h"
 
+namespace {
+int role_name_to_index(const std::string& name) {
+  static const std::vector<std::string> kRoles = {
+      "bass", "drums", "guitar", "piano", "strings", "synth", "winds", "percussion", "vocals"};
+  for (std::size_t i = 0; i < kRoles.size(); ++i) {
+    if (kRoles[i] == name) return static_cast<int>(i);
+  }
+  return 0;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   std::string model_pt;
+  std::string download_model;
+  std::string role_name = "bass";
   int bench_steps = 0;
   bool headless = false;
   std::filesystem::path ui_dir = "examples/mrt2/ui/dist";
@@ -41,6 +57,10 @@ int main(int argc, char** argv) {
       headless = true;
     } else if (arg == "--ui-dir" && i + 1 < argc) {
       ui_dir = argv[++i];
+    } else if (arg == "--role" && i + 1 < argc) {
+      role_name = argv[++i];
+    } else if (arg == "--download" && i + 1 < argc) {
+      download_model = argv[++i];
     } else if (arg.rfind("--", 0) != 0 && model_pt.empty()) {
       model_pt = arg;
     }
@@ -48,7 +68,25 @@ int main(int argc, char** argv) {
 
   std::cout << "=== Magenta RealTime Windows Native Host (Phase B) ===\n";
 
+  if (!download_model.empty()) {
+    std::string py = std::filesystem::exists(".venv/Scripts/python.exe")
+                         ? ".venv\\Scripts\\python.exe"
+                         : "python";
+    std::string cmd = py + " -m magenta_rt.torch.download " + download_model + " --export";
+    std::cout << "[Download] Running: " << cmd << "\n";
+    int rc = std::system(cmd.c_str());
+    if (rc != 0) {
+      std::cerr << "[Download] Failed with exit code " << rc << "\n";
+      return 1;
+    }
+    if (model_pt.empty()) {
+      const bool is_base = (download_model == "mrt2_base" || download_model == "mrt3_base");
+      model_pt = "exports/" + download_model + (is_base ? "_w4a32_q8.pt" : "_w4a32.pt");
+    }
+  }
+
   magentart::windows::CudaRealtimeRunner runner;
+  runner.set_role(role_name_to_index(role_name));
   if (!runner.load_model(model_pt, /*use_cuda_graph=*/true)) {
     return 1;
   }
@@ -63,15 +101,26 @@ int main(int argc, char** argv) {
 
 #ifdef _WIN32
   magentart::windows::WinMmMidiInput midi;
-  auto midi_devs = magentart::windows::WinMmMidiInput::list_devices();
-  if (!midi_devs.empty()) {
-    std::cout << "[WinMM] Opening MIDI input 0: " << midi_devs[0] << "\n";
-    midi.open(0, [&](int pitch, bool on) {
-      if (on) runner.note_on(pitch);
-      else runner.note_off(pitch);
+  if (!runner.is_a2a()) {
+    auto midi_devs = magentart::windows::WinMmMidiInput::list_devices();
+    if (!midi_devs.empty()) {
+      std::cout << "[WinMM] Opening MIDI input 0: " << midi_devs[0] << "\n";
+      midi.open(0, [&](int pitch, bool on) {
+        if (on) runner.note_on(pitch);
+        else runner.note_off(pitch);
+      });
+    } else {
+      std::cout << "[WinMM] No MIDI input devices detected.\n";
+    }
+  }
+
+  magentart::windows::WasapiAudioInput audio_in;
+  if (runner.is_a2a()) {
+    std::cout << "[MRT3] Audio-to-Audio mode active (role=" << role_name
+              << "). Use headphones!\n";
+    audio_in.start([&](const float* in, std::size_t frames) {
+      runner.write_input_audio_interleaved(in, frames);
     });
-  } else {
-    std::cout << "[WinMM] No MIDI input devices detected.\n";
   }
 
   magentart::windows::WasapiAudioOutput audio;
@@ -96,6 +145,7 @@ int main(int argc, char** argv) {
 
 #ifdef _WIN32
   audio.stop();
+  audio_in.stop();
   midi.close();
 #endif
   runner.stop();

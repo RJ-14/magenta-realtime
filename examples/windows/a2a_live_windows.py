@@ -175,6 +175,7 @@ def main() -> None:
   parser.add_argument("--checkpoint", type=str, default=None, help="Path to mrt3_base.safetensors")
   parser.add_argument("--encoder-checkpoint", type=str, default=None, help="Path to spectrostream encoder.safetensors")
   parser.add_argument("--resources", type=str, default=None, help="Path to resources/ dir containing musiccoca/")
+  parser.add_argument("--auto-download", action="store_true", help="Download mrt3_base + encoder + MusicCoCa from Hugging Face if missing")
   parser.add_argument("--prompt", default="bass", help="Text style prompt")
   parser.add_argument("--role", default="bass", choices=ROLE_NAMES, help="Accompaniment role")
   parser.add_argument("--bits", type=int, default=4, choices=[0, 4, 8])
@@ -188,10 +189,23 @@ def main() -> None:
   parser.add_argument("--device", type=str, default=None)
   args = parser.parse_args()
 
+  ckpt = args.checkpoint
+  enc_ckpt = args.encoder_checkpoint
+  res_dir = args.resources
+  if args.auto_download:
+    from magenta_rt.torch.download import (
+        download_model,
+        get_encoder_checkpoint_path,
+        get_resources_dir,
+    )
+    ckpt = str(download_model("mrt3_base", progress_cb=lambda f, m: print(f"[{int(f * 100):3d}%] {m}", flush=True)))
+    enc_ckpt = enc_ckpt or str(get_encoder_checkpoint_path())
+    res_dir = res_dir or str(get_resources_dir())
+
   system = MagentaRTA2ATorchSystem(
-      checkpoint=args.checkpoint,
-      encoder_checkpoint=args.encoder_checkpoint,
-      resources_dir=args.resources,
+      checkpoint=ckpt,
+      encoder_checkpoint=enc_ckpt,
+      resources_dir=res_dir,
       device=args.device,
       bits=None if args.bits == 0 else args.bits,
       group_size=args.group_size,

@@ -200,6 +200,14 @@ def _handle_ui_message(engine: TorchRealtimeEngine, msg: dict[str, Any]) -> dict
     engine.note_event(int(msg["note"]), bool(msg["on"]))
   elif mtype == "resetModel":
     engine.reset_model()
+  elif mtype == "downloadModel":
+    name = msg.get("name") or msg.get("value")
+    if name:
+      engine.download_model_async(str(name))
+  elif mtype == "selectModel":
+    name = msg.get("name") or msg.get("value")
+    if name:
+      engine.select_model_async(str(name))
   elif mtype == "uiReady":
     pass
   elif mtype == "log":
@@ -282,6 +290,7 @@ def main() -> None:
   )
   parser.add_argument("--checkpoint", type=str, default=None, help="Path to .safetensors checkpoint.")
   parser.add_argument("--resources", type=str, default=None, help="Path to resources/ dir containing musiccoca/.")
+  parser.add_argument("--auto-download", action="store_true", help="Automatically download model + MusicCoCa from Hugging Face if missing.")
   parser.add_argument("--device", type=str, default=None, help="cuda or cpu (default: auto).")
   parser.add_argument("--bits", type=int, default=4, choices=[0, 4, 8], help="Weight quantization bits (0=FP32, 4=W4A32, 8=W8A32).")
   parser.add_argument("--group-size", type=int, default=None, help="Quantization group size (default: 32 for 4-bit, 64 for 8-bit).")
@@ -293,10 +302,17 @@ def main() -> None:
 
   logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
+  ckpt = args.checkpoint
+  res_dir = args.resources
+  if args.auto_download and args.model in ("mrt2_small", "mrt2_base"):
+    from magenta_rt.torch.download import download_model, get_resources_dir
+    ckpt = str(download_model(args.model, progress_cb=lambda f, m: logger.info("[%d%%] %s", int(f * 100), m)))
+    res_dir = res_dir or str(get_resources_dir())
+
   engine = TorchRealtimeEngine(
       model_name=args.model,
-      checkpoint_path=args.checkpoint,
-      resources_dir=args.resources,
+      checkpoint_path=ckpt,
+      resources_dir=res_dir,
       device=args.device,
       bits=None if args.bits == 0 else args.bits,
       group_size=args.group_size,
