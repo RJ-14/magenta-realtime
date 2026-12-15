@@ -49,13 +49,12 @@ class RMSNorm(nn.Module):
     self.scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
-    if (
-        _cuda_ops is not None
-        and hasattr(_cuda_ops, "rmsnorm")
-        and x.is_cuda
-        and x.dtype == torch.float32
-    ):
-      return _cuda_ops.rmsnorm(x, self.scale, self.eps)
+    if _cuda_ops is not None and x.is_cuda and x.dtype == torch.float32:
+      magentart_ns = getattr(torch.ops, "magentart", None)
+      if magentart_ns is not None and hasattr(magentart_ns, "rmsnorm"):
+        return magentart_ns.rmsnorm(x, self.scale, self.eps)
+      if hasattr(_cuda_ops, "rmsnorm"):
+        return _cuda_ops.rmsnorm(x, self.scale, self.eps)
     orig_dtype = x.dtype
     x_f32 = x.to(torch.float32)
     rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
@@ -321,13 +320,19 @@ class StreamingAttentionResidual(nn.Module):
     capacity = self.max_past_horizon + 1
     write_idx = torch.remainder(cache.pos, capacity) if (self.dad_rate is not None and self.dad_rate > 0.0) else None
 
-    if (
-        _cuda_ops is not None
-        and hasattr(_cuda_ops, "kv_cache_update")
-        and cache.k.is_cuda
-        and cache.k.dtype == torch.float32
-    ):
-      _cuda_ops.kv_cache_update(cache.k, cache.v, cache.mask, cache.pos, k_new, v_new)
+    if _cuda_ops is not None and cache.k.is_cuda and cache.k.dtype == torch.float32:
+      magentart_ns = getattr(torch.ops, "magentart", None)
+      if magentart_ns is not None and hasattr(magentart_ns, "kv_cache_update"):
+        magentart_ns.kv_cache_update(cache.k, cache.v, cache.mask, cache.pos, k_new, v_new)
+      elif hasattr(_cuda_ops, "kv_cache_update"):
+        _cuda_ops.kv_cache_update(cache.k, cache.v, cache.mask, cache.pos, k_new, v_new)
+      else:
+        slot = torch.remainder(cache.pos, capacity)
+        new_valid = torch.ones((B, 1), device=x.device, dtype=torch.bool)
+        cache.k.index_copy_(2, slot, k_new)
+        cache.v.index_copy_(2, slot, v_new)
+        cache.mask.index_copy_(1, slot, new_valid)
+        cache.pos.add_(1)
     else:
       slot = torch.remainder(cache.pos, capacity)
       new_valid = torch.ones((B, 1), device=x.device, dtype=torch.bool)

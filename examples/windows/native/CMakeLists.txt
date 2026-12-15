@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Phase B: Native Windows C++20 Standalone App (CUDA + WASAPI + WinMM MIDI)
+# Phase B: Native Windows C++20 Standalone App (CUDA + WASAPI + WinMM MIDI + WebView2)
 #
 # Build from x64 Native Tools Command Prompt for VS 2022:
 #   cmake -S examples/windows/native -B build_win -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -34,6 +34,37 @@ add_executable(MagentaRTWindows
 target_link_libraries(MagentaRTWindows PRIVATE
     magentart_windows_core
 )
+
+option(MAGENTART_ENABLE_WEBVIEW2 "Embed Microsoft Edge WebView2 UI window" ON)
+if(WIN32 AND MAGENTART_ENABLE_WEBVIEW2)
+  set(_WV2_DIR "${CMAKE_CURRENT_BINARY_DIR}/_deps/webview2")
+  set(_WV2_NUPKG "${CMAKE_CURRENT_BINARY_DIR}/_deps/webview2.nupkg")
+  if(NOT EXISTS "${_WV2_DIR}/build/native/include/WebView2.h")
+    file(MAKE_DIRECTORY "${_WV2_DIR}")
+    file(DOWNLOAD
+        "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40"
+        "${_WV2_NUPKG}"
+        STATUS _DL_STATUS
+        TLS_VERIFY ON)
+    list(GET _DL_STATUS 0 _DL_CODE)
+    if(_DL_CODE EQUAL 0)
+      file(ARCHIVE_EXTRACT INPUT "${_WV2_NUPKG}" DESTINATION "${_WV2_DIR}")
+    else()
+      message(WARNING "Could not download WebView2 NuGet package; building in console mode.")
+    endif()
+  endif()
+
+  if(EXISTS "${_WV2_DIR}/build/native/include/WebView2.h")
+    message(STATUS "MagentaRTWindows: Enabling Microsoft Edge WebView2 UI host")
+    target_compile_definitions(MagentaRTWindows PRIVATE MAGENTART_WITH_WEBVIEW2=1)
+    target_include_directories(MagentaRTWindows PRIVATE "${_WV2_DIR}/build/native/include")
+    target_link_libraries(MagentaRTWindows PRIVATE
+        "${_WV2_DIR}/build/native/x64/WebView2LoaderStatic.lib"
+        shlwapi
+        version
+    )
+  endif()
+endif()
 
 if(WIN32)
   target_link_libraries(MagentaRTWindows PRIVATE

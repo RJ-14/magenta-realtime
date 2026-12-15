@@ -201,14 +201,25 @@ class QuantizedLinear(nn.Module):
     x_f32 = x.to(torch.float32) if orig_dtype != torch.float32 else x
 
     if _cuda_ops is not None and x_f32.is_cuda:
+      magentart_ns = getattr(torch.ops, "magentart", None)
       if self.bits == 4:
-        out = _cuda_ops.w4a32_linear(
-            x_f32, qweight, scales, zeros, bias, self.group_size
-        )
+        if magentart_ns is not None and hasattr(magentart_ns, "w4a32_linear"):
+          out = magentart_ns.w4a32_linear(
+              x_f32, qweight, scales, zeros, bias, self.group_size
+          )
+        else:
+          out = _cuda_ops.w4a32_linear(
+              x_f32, qweight, scales, zeros, bias, self.group_size
+          )
       else:
-        out = _cuda_ops.w8a32_linear(
-            x_f32, qweight, scales, zeros, bias, self.group_size
-        )
+        if magentart_ns is not None and hasattr(magentart_ns, "w8a32_linear"):
+          out = magentart_ns.w8a32_linear(
+              x_f32, qweight, scales, zeros, bias, self.group_size
+          )
+        else:
+          out = _cuda_ops.w8a32_linear(
+              x_f32, qweight, scales, zeros, bias, self.group_size
+          )
     else:
       w = unpack_affine_weights(
           qweight, scales, zeros, bits=self.bits, group_size=self.group_size

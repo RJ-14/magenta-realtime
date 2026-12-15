@@ -17,10 +17,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <vector>
 
 #ifdef MAGENTART_WITH_LIBTORCH
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
 #include <torch/script.h>
 #include <torch/torch.h>
 #endif
@@ -28,11 +35,105 @@
 namespace magentart {
 namespace windows {
 
+namespace {
+
+int discretize_cfg(float value, float step, int max_bin, float min_val = -1.0f) {
+  const float max_val = min_val + step * static_cast<float>(max_bin);
+  const float clamped = std::clamp(value, min_val, max_val);
+  const int bin = static_cast<int>(std::lround((clamped - min_val) / step));
+  return std::clamp(bin, 0, max_bin);
+}
+
+/// Tiny JSON field extractor for simple flat MRT2Message payloads
+/// (avoids pulling in a third-party JSON dependency for Phase B).
+bool extract_json_string(const std::string& json, const std::string& key, std::string& out) {
+  const std::string needle = "\"" + key + "\"";
+  auto pos = json.find(needle);
+  if (pos == std::string::npos) return false;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return false;
+  pos = json.find('"', pos + 1);
+  if (pos == std::string::npos) return false;
+  auto end = json.find('"', pos + 1);
+  if (end == std::string::npos) return false;
+  out = json.substr(pos + 1, end - pos - 1);
+  return true;
+}
+
+bool extract_json_number(const std::string& json, const std::string& key, double& out) {
+  const std::string needle = "\"" + key + "\"";
+  auto pos = json.find(needle);
+  if (pos == std::string::npos) return false;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return false;
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+  if (pos >= json.size()) return false;
+  if (json.compare(pos, 4, "true") == 0) { out = 1.0; return true; }
+  if (json.compare(pos, 5, "false") == 0) { out = 0.0; return true; }
+  char* endptr = nullptr;
+  out = std::strtod(json.c_str() + pos, &endptr);
+  return endptr != json.c_str() + pos;
+}
+
+}  // namespace
+
 struct CudaRealtimeRunner::Impl {
 #ifdef MAGENTART_WITH_LIBTORCH
   torch::jit::script::Module module;
   bool model_loaded = false;
+  bool graph_captured = false;
   torch::Device device{torch::kCUDA};
+
+  // Static GPU buffers for CUDA Graph replay
+  torch::Tensor cond_cpu;
+  torch::Tensor cond_buf;
+  torch::Tensor temp_buf;
+  torch::Tensor topk_buf;
+  torch::Tensor gumbel_buf;
+  torch::Tensor audio_out;
+  torch::Tensor audio_cpu;
+  std::unique_ptr<at::cuda::CUDAGraph> graph;
+
+  void reset_buffers() {
+    torch::NoGradGuard no_grad;
+    for (const auto& item : module.named_buffers()) {
+      if (item.name == "state_ss_lookahead_countdown") {
+        item.value.fill_(1);
+      } else if (item.name.rfind("state_", 0) == 0) {
+        item.value.zero_();
+      }
+    }
+  }
+
+  void run_step(const int32_t* cond_144, float temp, int topk, float* out_l, float* out_r) {
+    torch::NoGradGuard no_grad;
+    std::memcpy(cond_cpu.data_ptr<int32_t>(), cond_144, kMrt2CondChannels * sizeof(int32_t));
+    cond_buf.copy_(cond_cpu, /*non_blocking=*/true);
+    temp_buf.fill_(temp);
+    topk_buf.fill_(topk);
+
+    // In-place Gumbel(0, 1) noise on GPU
+    gumbel_buf.uniform_(1e-6f, 1.0f - 1e-6f);
+    gumbel_buf.log_().neg_().log_().neg_();
+
+    if (graph_captured && graph) {
+      graph->replay();
+    } else {
+      auto out = module.forward({cond_buf, temp_buf, topk_buf, gumbel_buf}).toTensor();
+      audio_out.copy_(out);
+    }
+
+    audio_cpu.copy_(audio_out, /*non_blocking=*/false);
+    if (device.is_cuda()) {
+      cudaDeviceSynchronize();
+    }
+    const float* src = audio_cpu.data_ptr<float>();
+    for (std::size_t i = 0; i < kFrameSamples; ++i) {
+      out_l[i] = src[i * 2 + 0];
+      out_r[i] = src[i * 2 + 1];
+    }
+  }
 #else
   bool model_loaded = false;
 #endif
@@ -43,8 +144,10 @@ CudaRealtimeRunner::CudaRealtimeRunner() : impl_(std::make_unique<Impl>()) {}
 
 CudaRealtimeRunner::~CudaRealtimeRunner() { stop(); }
 
-bool CudaRealtimeRunner::load_model(const std::string& model_pt_path) {
+bool CudaRealtimeRunner::load_model(const std::string& model_pt_path,
+                                    bool use_cuda_graph) {
   if (model_pt_path.empty()) {
+    model_name_ = "dry-run";
     std::cout << "[CudaRealtimeRunner] No .pt model supplied; running in "
                  "WASAPI/MIDI dry-run mode.\n";
     return true;
@@ -55,9 +158,47 @@ bool CudaRealtimeRunner::load_model(const std::string& model_pt_path) {
     impl_->module = torch::jit::load(model_pt_path, impl_->device);
     impl_->module.eval();
     impl_->model_loaded = true;
-    std::cout << "[CudaRealtimeRunner] Loaded TorchScript model: "
-              << model_pt_path << " on "
-              << (impl_->device.is_cuda() ? "CUDA" : "CPU") << "\n";
+    model_name_ = model_pt_path;
+
+    auto dev_opts_f32 = torch::TensorOptions().device(impl_->device).dtype(torch::kFloat32);
+    auto dev_opts_i32 = torch::TensorOptions().device(impl_->device).dtype(torch::kInt32);
+    auto pin_opts_i32 = torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt32).pinned_memory(impl_->device.is_cuda());
+    auto pin_opts_f32 = torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32).pinned_memory(impl_->device.is_cuda());
+
+    impl_->cond_cpu = torch::zeros({1, 1, static_cast<int64_t>(kMrt2CondChannels)}, pin_opts_i32);
+    impl_->cond_buf = torch::zeros({1, 1, static_cast<int64_t>(kMrt2CondChannels)}, dev_opts_i32);
+    impl_->temp_buf = torch::full({1}, 1.1f, dev_opts_f32);
+    impl_->topk_buf = torch::full({1}, 50, dev_opts_i32);
+    impl_->gumbel_buf = torch::zeros({12, 1, 1, 1024}, dev_opts_f32);
+    impl_->audio_out = torch::zeros({1, static_cast<int64_t>(kFrameSamples), 2}, dev_opts_f32);
+    impl_->audio_cpu = torch::zeros({1, static_cast<int64_t>(kFrameSamples), 2}, pin_opts_f32);
+
+    if (use_cuda_graph && impl_->device.is_cuda()) {
+      torch::NoGradGuard no_grad;
+      auto capture_stream = at::cuda::getStreamFromPool();
+      at::cuda::CUDAStreamGuard guard(capture_stream);
+      // Warmup
+      for (int i = 0; i < 3; ++i) {
+        auto out = impl_->module.forward({impl_->cond_buf, impl_->temp_buf, impl_->topk_buf, impl_->gumbel_buf}).toTensor();
+        impl_->audio_out.copy_(out);
+      }
+      cudaStreamSynchronize(capture_stream.stream());
+      impl_->reset_buffers();
+
+      impl_->graph = std::make_unique<at::cuda::CUDAGraph>();
+      impl_->graph->capture_begin();
+      auto out = impl_->module.forward({impl_->cond_buf, impl_->temp_buf, impl_->topk_buf, impl_->gumbel_buf}).toTensor();
+      impl_->audio_out.copy_(out);
+      impl_->graph->capture_end();
+      cudaStreamSynchronize(capture_stream.stream());
+      impl_->reset_buffers();
+      impl_->graph_captured = true;
+      std::cout << "[CudaRealtimeRunner] Captured C++ CUDA Graph for "
+                << model_pt_path << "\n";
+    } else {
+      std::cout << "[CudaRealtimeRunner] Loaded TorchScript model (eager): "
+                << model_pt_path << "\n";
+    }
     return true;
   } catch (const c10::Error& e) {
     std::cerr << "[CudaRealtimeRunner] Failed to load model: " << e.what()
@@ -98,6 +239,11 @@ void CudaRealtimeRunner::reset_model() {
   ring_r_.clear();
 }
 
+void CudaRealtimeRunner::set_musiccoca_tokens(const std::array<int, 12>& tokens) {
+  std::lock_guard<std::mutex> lock(mc_mutex_);
+  musiccoca_tokens_ = tokens;
+}
+
 void CudaRealtimeRunner::set_param(int index, float value) {
   switch (index) {
     case 0: temperature_.store(value, std::memory_order_relaxed); break;
@@ -114,6 +260,62 @@ void CudaRealtimeRunner::set_param(int index, float value) {
     case 48: cfg_drums_.store(value, std::memory_order_relaxed); break;
     default: break;
   }
+}
+
+void CudaRealtimeRunner::build_conditioning(int32_t* out_144, bool& any_note,
+                                            int& active_pitch) {
+  // Layout matches MRT2 (144 channels):
+  //   [0..11]    MusicCoCa (12 tokens, offset=7; tail 6 masked -> -1 + 7 = 6)
+  //   [12..139]  PianoRoll with onsets (128 tokens, offset=7)
+  //   [140]      Drum pianoroll (1 token, offset=7; drumless -> 0+7=7 else -1+7=6)
+  //   [141..142] CFG MusicCoCa & Notes (2 tokens, offset=6, step=0.2, min=-1.0, max_bin=40)
+  //   [143]      CFG Drums (1 token, offset=6, step=1.0, min=-1.0, max_bin=8)
+  std::array<int, 12> mc;
+  {
+    std::lock_guard<std::mutex> lock(mc_mutex_);
+    mc = musiccoca_tokens_;
+  }
+  for (int i = 0; i < 6; ++i) out_144[i] = mc[i] + 7;
+  for (int i = 6; i < 12; ++i) out_144[i] = 6;  // masked tail
+
+  any_note = false;
+  active_pitch = 60;
+  int pr[128];
+  std::fill_n(pr, 128, -1);
+
+  std::vector<int> active;
+  magentart::core::NoteState observed[128];
+  for (int p = 0; p < 128; ++p) {
+    observed[p] = midi_tracker_.evaluateAndUpdate(p);
+    if (observed[p] != magentart::core::NOTE_IDLE) {
+      any_note = true;
+      active_pitch = p;
+      active.push_back(p);
+    }
+  }
+  const int unmask = unmask_width_.load(std::memory_order_relaxed);
+  if (unmask > 0 && !active.empty()) {
+    for (int p : active) {
+      for (int q = std::max(0, p - unmask); q <= std::min(127, p + unmask); ++q) {
+        pr[q] = 0;
+      }
+    }
+  }
+  const bool onset = onset_mode_.load(std::memory_order_relaxed);
+  for (int p : active) {
+    if (onset) {
+      pr[p] = (observed[p] == magentart::core::NOTE_ONSET ||
+               observed[p] == magentart::core::NOTE_ONSET_RELEASED) ? 2 : 1;
+    } else {
+      pr[p] = 3;
+    }
+  }
+  for (int p = 0; p < 128; ++p) out_144[12 + p] = pr[p] + 7;
+
+  out_144[140] = (drumless_.load(std::memory_order_relaxed) ? 0 : -1) + 7;
+  out_144[141] = discretize_cfg(cfg_musiccoca_.load(std::memory_order_relaxed), 0.2f, 40, -1.0f) + 6;
+  out_144[142] = discretize_cfg(cfg_notes_.load(std::memory_order_relaxed), 0.2f, 40, -1.0f) + 6;
+  out_144[143] = discretize_cfg(cfg_drums_.load(std::memory_order_relaxed), 1.0f, 8, -1.0f) + 6;
 }
 
 void CudaRealtimeRunner::read_audio_interleaved(float* out_interleaved,
@@ -148,6 +350,39 @@ void CudaRealtimeRunner::read_audio_interleaved(float* out_interleaved,
   }
 }
 
+void CudaRealtimeRunner::benchmark(int steps) {
+  std::vector<float> buf_l(kFrameSamples), buf_r(kFrameSamples);
+  int32_t cond[kMrt2CondChannels];
+  bool any_note = false;
+  int pitch = 60;
+  build_conditioning(cond, any_note, pitch);
+
+  std::vector<double> times;
+  times.reserve(steps);
+  for (int i = 0; i < steps; ++i) {
+    const auto t0 = std::chrono::steady_clock::now();
+#ifdef MAGENTART_WITH_LIBTORCH
+    if (impl_->model_loaded) {
+      impl_->run_step(cond, temperature_.load(), top_k_.load(), buf_l.data(), buf_r.data());
+    }
+#endif
+    const auto t1 = std::chrono::steady_clock::now();
+    times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+  }
+  std::sort(times.begin(), times.end());
+  double sum = 0.0;
+  for (double t : times) sum += t;
+  const double mean = sum / times.size();
+  const double p50 = times[times.size() / 2];
+  const double p95 = times[static_cast<std::size_t>(times.size() * 0.95)];
+  const double p99 = times[static_cast<std::size_t>(times.size() * 0.99)];
+  std::cout << std::fixed << std::setprecision(2)
+            << "C++ LibTorch Benchmark (" << steps << " frames):\n"
+            << "  Mean: " << mean << " ms (RTF = " << (mean / 40.0) << "x)\n"
+            << "  P50:  " << p50 << " ms | P95: " << p95 << " ms | P99: " << p99 << " ms\n"
+            << "  Status: " << (p95 < 40.0 ? "REAL-TIME OK (< 40.0 ms)" : "BELOW REAL-TIME") << "\n";
+}
+
 RunnerMetrics CudaRealtimeRunner::get_metrics() const {
   RunnerMetrics m;
   m.frame_ms = frame_ms_.load(std::memory_order_relaxed);
@@ -160,12 +395,76 @@ RunnerMetrics CudaRealtimeRunner::get_metrics() const {
   return m;
 }
 
+std::string CudaRealtimeRunner::get_ui_state_json() const {
+  const auto m = get_metrics();
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3)
+     << "{\"isPlaying\":" << (is_playing() ? "true" : "false")
+     << ",\"modelName\":\"" << model_name_ << "\""
+     << ",\"metrics\":{"
+     << "\"generationRtf\":" << m.generation_rtf
+     << ",\"frameMs\":" << m.frame_ms
+     << ",\"leftLevel\":" << m.left_level
+     << ",\"rightLevel\":" << m.right_level
+     << ",\"bufferAvail\":" << m.buffer_avail
+     << ",\"bufferCap\":" << m.buffer_cap
+     << ",\"droppedFrames\":" << m.dropped_frames
+     << "},\"params\":{"
+     << "\"0\":" << temperature_.load(std::memory_order_relaxed)
+     << ",\"1\":" << top_k_.load(std::memory_order_relaxed)
+     << ",\"3\":" << cfg_musiccoca_.load(std::memory_order_relaxed)
+     << ",\"4\":" << cfg_notes_.load(std::memory_order_relaxed)
+     << ",\"5\":" << volume_db_.load(std::memory_order_relaxed)
+     << ",\"6\":" << (mute_.load(std::memory_order_relaxed) ? "true" : "false")
+     << ",\"39\":" << (drumless_.load(std::memory_order_relaxed) ? "true" : "false")
+     << ",\"45\":" << (midi_gate_.load(std::memory_order_relaxed) ? "true" : "false")
+     << ",\"46\":" << (onset_mode_.load(std::memory_order_relaxed) ? "true" : "false")
+     << ",\"48\":" << cfg_drums_.load(std::memory_order_relaxed)
+     << "}}";
+  return os.str();
+}
+
+void CudaRealtimeRunner::handle_ui_message_json(const std::string& json_msg) {
+  std::string type;
+  if (!extract_json_string(json_msg, "type", type)) return;
+  if (type == "togglePlay") {
+    double v = 0.0;
+    if (extract_json_number(json_msg, "value", v)) {
+      set_playing(v >= 0.5);
+    } else {
+      set_playing(!is_playing());
+    }
+  } else if (type == "param") {
+    double idx = 0.0, val = 0.0;
+    if (extract_json_number(json_msg, "index", idx) &&
+        extract_json_number(json_msg, "value", val)) {
+      set_param(static_cast<int>(std::lround(idx)), static_cast<float>(val));
+    }
+  } else if (type == "kbdNote") {
+    double note = 60.0, on = 0.0;
+    if (extract_json_number(json_msg, "note", note) &&
+        extract_json_number(json_msg, "on", on)) {
+      if (on >= 0.5) note_on(static_cast<int>(std::lround(note)));
+      else note_off(static_cast<int>(std::lround(note)));
+    }
+  } else if (type == "resetModel") {
+    reset_model();
+  }
+}
+
 void CudaRealtimeRunner::inference_loop() {
   std::vector<float> buf_l(kFrameSamples, 0.0f);
   std::vector<float> buf_r(kFrameSamples, 0.0f);
-  const std::size_t target_fill = kFrameSamples * 4;  // 160 ms cushion
+  int32_t cond[kMrt2CondChannels];
+  const std::size_t target_fill = kFrameSamples * 4;
 
   while (running_.load(std::memory_order_relaxed)) {
+    if (reset_requested_.exchange(false, std::memory_order_relaxed)) {
+#ifdef MAGENTART_WITH_LIBTORCH
+      if (impl_->model_loaded) impl_->reset_buffers();
+#endif
+    }
+
     if (!playing_.load(std::memory_order_relaxed)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
       continue;
@@ -175,30 +474,19 @@ void CudaRealtimeRunner::inference_loop() {
       continue;
     }
 
-    const auto t0 = std::chrono::steady_clock::now();
-
-    // Consume latched MIDI note states for this 25 Hz frame
     bool any_note = false;
     int active_pitch = 60;
-    for (int p = 0; p < 128; ++p) {
-      auto st = midi_tracker_.evaluateAndUpdate(p);
-      if (st != magentart::core::NOTE_IDLE) {
-        any_note = true;
-        active_pitch = p;
-      }
-    }
+    build_conditioning(cond, any_note, active_pitch);
+
+    const auto t0 = std::chrono::steady_clock::now();
 
     if (impl_->model_loaded) {
 #ifdef MAGENTART_WITH_LIBTORCH
-      torch::NoGradGuard no_grad;
-      // Placeholder for TorchScript step invocation once exported via export_libtorch.py.
-      // Outputs [1, 1920, 2] stereo float32.
-      std::fill(buf_l.begin(), buf_l.end(), 0.0f);
-      std::fill(buf_r.begin(), buf_r.end(), 0.0f);
+      impl_->run_step(cond, temperature_.load(std::memory_order_relaxed),
+                      top_k_.load(std::memory_order_relaxed),
+                      buf_l.data(), buf_r.data());
 #endif
     } else {
-      // Dry-run mode: soft sine wave driven by MIDI pitch so WASAPI + WinMM
-      // audio/MIDI latency can be tested immediately.
       const double freq = 440.0 * std::pow(2.0, (active_pitch - 69) / 12.0);
       const double dphi = 2.0 * 3.14159265358979323846 * freq / static_cast<double>(kSampleRate);
       const float amp = any_note ? 0.15f : 0.02f;

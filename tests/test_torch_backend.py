@@ -194,6 +194,32 @@ def test_windows_server_websocket_bridge():
     engine.stop()
 
 
+def test_torchscript_export_roundtrip(tmp_path):
+  from magenta_rt.torch.export_libtorch import export_torchscript
+
+  pt_path = tmp_path / "mrt2_tiny_w4a32.pt"
+  export_torchscript(
+      model_name="mrt2_tiny",
+      output_path=pt_path,
+      bits=4,
+      group_size=32,
+      device_str="cpu",
+  )
+  assert pt_path.exists()
+
+  loaded = torch.jit.load(str(pt_path), map_location="cpu")
+  cond = torch.zeros((1, 1, 144), dtype=torch.int32)
+  temp = torch.tensor([1.0], dtype=torch.float32)
+  topk = torch.tensor([50], dtype=torch.int32)
+  gumbel = torch.zeros((12, 1, 1, 1024), dtype=torch.float32)
+
+  with torch.inference_mode():
+    for _ in range(3):
+      audio = loaded(cond, temp, topk, gumbel)
+      assert audio.shape == (1, FRAME_SAMPLES, 2)
+      assert torch.isfinite(audio).all()
+
+
 def test_jax_to_torch_parity_depthformer_and_spectrostream():
   """End-to-end float32 numerical parity between JAX MagentaRTSampler and PyTorch."""
   jax = pytest.importorskip("jax")

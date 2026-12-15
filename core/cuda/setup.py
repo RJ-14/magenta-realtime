@@ -40,7 +40,7 @@ setup(
     ext_modules=[
         CUDAExtension(
             name="magenta_rt_cuda",
-            sources=["torch_ops.cpp", "w4a32_gemv.cu"],
+            sources=["torch_ops.cpp", "torch_library_ops.cpp", "w4a32_gemv.cu"],
             extra_compile_args={"cxx": cxx_flags, "nvcc": nvcc_flags},
         )
     ],
