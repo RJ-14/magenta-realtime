@@ -54,6 +54,8 @@ def run_benchmark(
     warmup: int,
     use_cuda_graph: bool,
     device_str: str | None,
+    active_codebooks: int | None = None,
+    profile_stages: bool = False,
 ) -> None:
   device = torch.device(
       device_str if device_str else ("cuda" if torch.cuda.is_available() else "cpu")
@@ -62,10 +64,11 @@ def run_benchmark(
   print(f"  Model:          {model_name}")
   print(f"  Device:         {device}" + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
   print(f"  Quantization:   {'FP32' if bits is None else f'W{bits}A32 (group_size={group_size or (32 if bits == 4 else 64)})'}")
+  print(f"  Active RVQs:    {active_codebooks or 12} / 12")
   print(f"  CUDA Extension: {'INSTALLED (fast sm_61 kernel)' if has_cuda_extension() else 'NOT BUILT (PyTorch fallback)'}")
   print(f"  CUDA Graph:     {use_cuda_graph and device.type == 'cuda'}")
 
-  sampler = MagentaRTTorchSampler(model_name).eval()
+  sampler = MagentaRTTorchSampler(model_name, num_active_codebooks=active_codebooks).eval()
   sampler.to(device)
   if bits is not None:
     quantize_model(sampler.depthformer, bits=bits, group_size=group_size)
@@ -118,15 +121,47 @@ def run_benchmark(
   print(f"  P99:  {p99_ms:6.2f} ms")
   print(f"  Status: {status}")
 
+  if profile_stages:
+    def _sync():
+      if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    df_st = sampler.depthformer.init_state(1, device)
+    ss_st = sampler.spectrostream.init_state(1, device)
+    c_dev = cond_t.to(device=device, dtype=torch.int32)
+    with torch.inference_mode():
+      # Warmup
+      tok, df_st = sampler.depthformer.step(c_dev, df_st)
+      codes = torch.remainder(tok - 6, 1024)
+      _, ss_st = sampler.spectrostream.step(codes, ss_st)
+      _sync()
+      n_p = 10
+      t_df, t_ss = 0.0, 0.0
+      for _ in range(n_p):
+        t0 = time.perf_counter()
+        tok, df_st = sampler.depthformer.step(c_dev, df_st)
+        _sync()
+        t1 = time.perf_counter()
+        codes = torch.remainder(tok - 6, 1024)
+        _, ss_st = sampler.spectrostream.step(codes, ss_st)
+        _sync()
+        t2 = time.perf_counter()
+        t_df += (t1 - t0) * 1000.0
+        t_ss += (t2 - t1) * 1000.0
+    print(f"\nEager Stage Breakdown (avg over {n_p} frames):")
+    print(f"  Depthformer:   {t_df / n_p:6.2f} ms")
+    print(f"  SpectroStream: {t_ss / n_p:6.2f} ms")
+
 
 def main() -> None:
   parser = argparse.ArgumentParser(description="Benchmark Magenta RealTime PyTorch/CUDA latency")
   parser.add_argument("--model", default="mrt2_small", choices=["mrt2_tiny", "mrt2_small", "mrt2_base", "mrt3_base"])
   parser.add_argument("--bits", type=int, default=4, choices=[0, 4, 8])
   parser.add_argument("--group-size", type=int, default=None)
+  parser.add_argument("--active-codebooks", type=int, default=None, help="Active RVQ codebooks (1..12, e.g., 8 skips 4 fine depth steps).")
   parser.add_argument("--steps", type=int, default=50)
   parser.add_argument("--warmup", type=int, default=5)
   parser.add_argument("--no-cuda-graph", action="store_true")
+  parser.add_argument("--profile", action="store_true", help="Print eager Depthformer vs SpectroStream breakdown.")
   parser.add_argument("--device", type=str, default=None)
   args = parser.parse_args()
 
@@ -138,6 +173,8 @@ def main() -> None:
       warmup=args.warmup,
       use_cuda_graph=not args.no_cuda_graph,
       device_str=args.device,
+      active_codebooks=args.active_codebooks,
+      profile_stages=args.profile,
   )
 
 

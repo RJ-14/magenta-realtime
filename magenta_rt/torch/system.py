@@ -143,9 +143,16 @@ def build_mrt2_conditioning_frame(
 class MagentaRTTorchSampler(nn.Module):
   """Combined Depthformer + SpectroStream streaming sampler."""
 
-  def __init__(self, model_name: str = "mrt2_small"):
+  def __init__(
+      self,
+      model_name: str = "mrt2_small",
+      num_active_codebooks: int | None = None,
+  ):
     super().__init__()
-    self.config: DepthformerConfig = get_depthformer_config(model_name)
+    cfg = get_depthformer_config(model_name)
+    if num_active_codebooks is not None:
+      cfg = dataclasses.replace(cfg, num_active_codebooks=num_active_codebooks)
+    self.config: DepthformerConfig = cfg
     self.depthformer = Depthformer(self.config)
     self.spectrostream = SpectroStreamDecoder(
         rvq_truncation_level=self.config.num_codebooks
@@ -205,12 +212,15 @@ class MagentaRTTorchSystem:
       bits: int | None = 4,
       group_size: int | None = None,
       use_cuda_graph: bool = True,
+      num_active_codebooks: int | None = None,
   ):
     self.size = size
     self.device = torch.device(
         device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
     )
-    self.sampler = MagentaRTTorchSampler(size)
+    self.sampler = MagentaRTTorchSampler(
+        size, num_active_codebooks=num_active_codebooks
+    )
     self.sampler.eval()
 
     if checkpoint is not None:

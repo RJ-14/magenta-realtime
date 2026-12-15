@@ -1,0 +1,59 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Phase B: Native Windows C++20 + CUDA (Pascal sm_61+) inference core library.
+# Reuses:
+#   - core/cuda/w4a32_gemv.cu  (Pascal W4A32/W8A32 GEMV kernels from Phase A+)
+#   - core/src/midi_note_tracker.cpp
+#   - core/include/magentart/ring_buffer.h
+
+cmake_minimum_required(VERSION 3.24)
+project(magentart_windows_core LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set(CMAKE_CUDA_ARCHITECTURES 61)
+endif()
+
+set(MAGENTART_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+
+add_library(magentart_windows_core STATIC
+    cuda_realtime_runner.cpp
+    "${MAGENTART_ROOT}/core/cuda/w4a32_gemv.cu"
+    "${MAGENTART_ROOT}/core/src/midi_note_tracker.cpp"
+)
+
+target_include_directories(magentart_windows_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${MAGENTART_ROOT}/core/include"
+    "${MAGENTART_ROOT}/core/src"
+    "${MAGENTART_ROOT}/core/cuda"
+)
+
+# Optionally link LibTorch (auto-discovered from .venv/Lib/site-packages/torch)
+option(MAGENTART_USE_LIBTORCH "Link LibTorch C++ for .pt model execution" ON)
+if(MAGENTART_USE_LIBTORCH)
+  if(NOT DEFINED Torch_DIR AND EXISTS "${MAGENTART_ROOT}/.venv/Lib/site-packages/torch/share/cmake/Torch")
+    set(Torch_DIR "${MAGENTART_ROOT}/.venv/Lib/site-packages/torch/share/cmake/Torch")
+  endif()
+  find_package(Torch QUIET)
+  if(Torch_FOUND)
+    message(STATUS "magentart_windows_core: Linking LibTorch from ${Torch_DIR}")
+    target_compile_definitions(magentart_windows_core PUBLIC MAGENTART_WITH_LIBTORCH=1)
+    target_link_libraries(magentart_windows_core PUBLIC "${TORCH_LIBRARIES}")
+  else()
+    message(WARNING "LibTorch not found; building CudaRealtimeRunner in dry-run WASAPI/MIDI mode. Set -DTorch_DIR=... to enable LibTorch.")
+  endif()
+endif()

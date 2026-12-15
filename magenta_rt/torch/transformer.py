@@ -143,10 +143,14 @@ class KVCache:
     )
 
   def copy_(self, other: "KVCache") -> None:
-    self.k.copy_(other.k)
-    self.v.copy_(other.v)
-    self.mask.copy_(other.mask)
-    self.pos.copy_(other.pos)
+    if self.k.data_ptr() != other.k.data_ptr():
+      self.k.copy_(other.k)
+    if self.v.data_ptr() != other.v.data_ptr():
+      self.v.copy_(other.v)
+    if self.mask.data_ptr() != other.mask.data_ptr():
+      self.mask.copy_(other.mask)
+    if self.pos.data_ptr() != other.pos.data_ptr():
+      self.pos.copy_(other.pos)
 
 
 def _apply_rope_step(
@@ -246,16 +250,17 @@ class StreamingAttentionResidual(nn.Module):
       device: torch.device,
       dtype: torch.dtype = torch.float32,
   ) -> KVCache:
+    capacity = self.max_past_horizon + 1
     return KVCache(
         k=torch.zeros(
-            batch_size, self.max_past_horizon, self.num_heads, self.dim_per_head,
+            batch_size, capacity, self.num_heads, self.dim_per_head,
             device=device, dtype=dtype,
         ),
         v=torch.zeros(
-            batch_size, self.max_past_horizon, self.num_heads, self.dim_per_head,
+            batch_size, capacity, self.num_heads, self.dim_per_head,
             device=device, dtype=dtype,
         ),
-        mask=torch.zeros(batch_size, self.max_past_horizon, device=device, dtype=torch.bool),
+        mask=torch.zeros(batch_size, capacity, device=device, dtype=torch.bool),
         pos=torch.zeros(1, device=device, dtype=torch.long),
     )
 
@@ -273,7 +278,11 @@ class StreamingAttentionResidual(nn.Module):
       source: torch.Tensor | None = None,
       dropout_alpha: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, KVCache]:
-    """Single-frame streaming step: ``x`` is ``[B, 1, D]``."""
+    """Single-frame streaming step: ``x`` is ``[B, 1, D]``.
+
+    Uses an in-place circular ring buffer of size ``max_past_horizon + 1``
+    so zero full-cache copies or allocations occur per frame (CUDA-Graph safe).
+    """
     B, T, _ = x.shape
     assert T == 1, f"Streaming step expects T=1, got T={T}"
 
@@ -289,29 +298,18 @@ class StreamingAttentionResidual(nn.Module):
       q = _apply_rope_step(q, cache.pos)
       k_new = _apply_rope_step(k_new, cache.pos)
 
-    # Concatenate past cache + current frame -> window of size (max_past_horizon + 1).
-    if self.max_past_horizon > 0:
-      k_full = torch.cat([cache.k, k_new], dim=1)
-      v_full = torch.cat([cache.v, v_new], dim=1)
-      new_valid = torch.ones((B, 1), device=x.device, dtype=torch.bool)
-      mask_full = torch.cat([cache.mask, new_valid], dim=1)
+    capacity = self.max_past_horizon + 1
+    write_idx = torch.remainder(cache.pos, capacity)  # [1] int64
+    new_valid = torch.ones((B, 1), device=x.device, dtype=torch.bool)
 
-      next_cache = KVCache(
-          k=k_full[:, 1:, :, :],
-          v=v_full[:, 1:, :, :],
-          mask=mask_full[:, 1:],
-          pos=cache.pos + 1,
-      )
-    else:
-      k_full = k_new
-      v_full = v_new
-      mask_full = torch.ones((B, 1), device=x.device, dtype=torch.bool)
-      next_cache = KVCache(
-          k=cache.k,
-          v=cache.v,
-          mask=cache.mask,
-          pos=cache.pos + 1,
-      )
+    cache.k.index_copy_(1, write_idx, k_new)
+    cache.v.index_copy_(1, write_idx, v_new)
+    cache.mask.index_copy_(1, write_idx, new_valid)
+    cache.pos.add_(1)
+
+    k_full = cache.k
+    v_full = cache.v
+    mask_full = cache.mask
 
     # Scale queries and compute attention logits in float32 for precision.
     q_scaled = self._scale_queries(q).to(torch.float32)  # [B, 1, H, D_h]
@@ -351,8 +349,8 @@ class StreamingAttentionResidual(nn.Module):
     if self.dad_rate is not None and self.dad_rate > 0.0:
       alpha = dropout_alpha if dropout_alpha is not None else self.dad_alpha
       if alpha is not None:
-        K_len = probs.shape[-1]
-        dist = torch.arange(K_len - 1, -1, -1, device=x.device, dtype=torch.float32)
+        slot_ids = torch.arange(capacity, device=x.device, dtype=torch.long)
+        dist = torch.remainder(write_idx - slot_ids, capacity).to(torch.float32)
         if isinstance(alpha, torch.Tensor):
           alpha_t = alpha.to(torch.float32).view(-1, 1, 1, 1)
         else:
@@ -368,7 +366,7 @@ class StreamingAttentionResidual(nn.Module):
     ctx_flat = ctx.reshape(B, 1, self.num_heads * self.dim_per_head).to(x.dtype)
     out = self.out_proj(ctx_flat)
     out = self.post_norm(out)
-    return x + out, next_cache
+    return x + out, cache
 
 
 class TransformerFFNResidual(nn.Module):
