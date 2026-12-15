@@ -30,7 +30,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "=== 3. Installing runtime dependencies (audio, MIDI, web UI server) ===" -ForegroundColor Cyan
-pip install numpy scipy safetensors einops soundfile sounddevice python-rtmidi fastapi uvicorn websockets sentencepiece huggingface_hub click tensorflow
+pip install numpy scipy safetensors einops soundfile sounddevice python-rtmidi fastapi uvicorn websockets sentencepiece huggingface_hub click tensorflow librosa resampy
 
 Write-Host "=== 4. Compiling Pascal W4A32/W8A32 CUDA GEMV kernel (core/cuda) ===" -ForegroundColor Cyan
 $env:TORCH_CUDA_ARCH_LIST = "6.1+PTX"

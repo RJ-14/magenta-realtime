@@ -425,7 +425,7 @@ class WindowsMusicCoCaWrapper:
     try:
       from magenta_rt import musiccoca
       if resources_dir is not None:
-        self._backend = musiccoca.MusicCoCa(assets_dir=resources_dir / "musiccoca")
+        self._backend = musiccoca.MusicCoCa(resource_dir=resources_dir / "musiccoca")
       else:
         self._backend = musiccoca.MusicCoCa()
       logger.info("Loaded MusicCoCa via magenta_rt.musiccoca")
