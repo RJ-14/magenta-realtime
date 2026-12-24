@@ -29,9 +29,11 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
+import subprocess
 import sys
-from typing import Any
+from typing import Any, Callable
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -54,6 +56,7 @@ _WS_BRIDGE_SHIM = """
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = proto + '//' + location.host + '/ws';
   let ws = null;
+  let connectedBefore = false;
   const queue = [];
 
   function connect() {
@@ -62,7 +65,9 @@ _WS_BRIDGE_SHIM = """
       while (queue.length > 0) {
         ws.send(JSON.stringify(queue.shift()));
       }
-      ws.send(JSON.stringify({type: 'uiReady'}));
+      // The page announces itself on load; after a reconnect ask for a full resync.
+      if (connectedBefore) ws.send(JSON.stringify({type: 'uiReady'}));
+      connectedBefore = true;
     };
     ws.onmessage = (ev) => {
       try {
@@ -161,7 +166,18 @@ _FALLBACK_HTML = """<!doctype html>
     document.getElementById('cfgVal').textContent = e.target.value;
     post({type: 'param', index: 3, value: parseFloat(e.target.value)});
   };
+  const setSlider = (id, value) => {
+    if (value === undefined) return;
+    document.getElementById(id + 'Slider').value = value;
+    document.getElementById(id + 'Val').textContent = value;
+  };
   window.updateState = (s) => {
+    if (s.params) {
+      setSlider('temp', s.params.temperature);
+      setSlider('topk', s.params.topk);
+      setSlider('cfg', s.params.cfgmusiccoca);
+    }
+    if (s.isPlaying === undefined) s.isPlaying = playing;
     playing = !!s.isPlaying;
     const btn = document.getElementById('playBtn');
     btn.textContent = playing ? 'Stop' : 'Play';
@@ -175,58 +191,72 @@ _FALLBACK_HTML = """<!doctype html>
       document.getElementById('mDrop').textContent = String(s.metrics.droppedFrames ?? 0);
     }
   };
+  post({type: 'uiReady'});
 </script>
 </body>
 </html>
 """
 
 
-def _handle_ui_message(engine: TorchRealtimeEngine, msg: dict[str, Any]) -> dict[str, Any] | None:
-  """Dispatches a single ``MRT2Message`` from the React UI to ``TorchRealtimeEngine``."""
+def _open_folder(path: Path) -> None:
+  path.mkdir(parents=True, exist_ok=True)
+  if sys.platform == "win32":
+    os.startfile(str(path))
+  else:
+    subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+
+
+def _handle_ui_message(
+    engine: TorchRealtimeEngine,
+    msg: dict[str, Any],
+    send_event: Callable[[str, Any], None],
+) -> dict[str, Any] | None:
+  """Dispatches one ``MRT2Message`` from the React UI.
+
+  Returns state the UI asked for, or ``None``. ``send_event`` may be called later
+  from another thread.
+  """
   mtype = msg.get("type")
+  if mtype == "uiReady":
+    return engine.get_ui_state()
   if mtype == "togglePlay":
     val = msg.get("value")
-    if val is None:
-      engine.set_playing(not engine._playing)
-    else:
-      engine.set_playing(bool(val))
+    engine.set_playing(not engine.is_playing if val is None else bool(val))
   elif mtype == "param":
     engine.set_param(int(msg["index"]), float(msg["value"]))
   elif mtype == "textPrompts":
-    engine.set_text_prompts(msg.get("value", []))
-    if "seq" in msg:
-      return {"kind": "event", "payload": {"name": "promptsApplied", "value": msg["seq"]}}
+    seq = msg.get("seq")
+    on_applied = None if seq is None else (lambda: send_event("promptsApplied", seq))
+    engine.set_text_prompts(msg.get("value") or [], on_applied)
   elif mtype == "kbdNote":
     engine.note_event(int(msg["note"]), bool(msg["on"]))
-  elif mtype == "resetModel":
+  elif mtype in ("resetModel", "silentPrefill"):
+    engine.reset_model()  # restores the silence-prefilled state
+  elif mtype == "resetToFactory":
+    engine.reset_params()
     engine.reset_model()
-  elif mtype == "downloadModel":
-    name = msg.get("name") or msg.get("value")
-    if name:
-      engine.download_model_async(str(name))
-  elif mtype == "initResources":
-    name = msg.get("modelName") or msg.get("name") or "mrt2_small"
-    engine.download_model_async(str(name))
-  elif mtype == "selectDownloadFolder":
-    import os
-    import subprocess
-    from magenta_rt.torch.download import get_download_root
-    root = get_download_root()
-    root.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "win32":
-      os.startfile(str(root))
-    elif sys.platform == "darwin":
-      subprocess.Popen(["open", str(root)])
-    else:
-      subprocess.Popen(["xdg-open", str(root)])
+    return engine.get_ui_state()
+  elif mtype in ("downloadModel", "initResources"):
+    name = msg.get("name") or msg.get("modelName") or msg.get("value")
+    engine.download_model_async(str(name or "mrt2_small"))
   elif mtype == "selectModel":
     name = msg.get("name") or msg.get("value")
     if name:
       engine.select_model_async(str(name))
-  elif mtype == "uiReady":
-    pass
+  elif mtype in ("listLocalModels", "listRemoteModels"):
+    state = engine.get_ui_state()
+    return {k: state[k] for k in ("localModels", "remoteModels")}
+  elif mtype == "selectMidiSource":
+    engine.midi_input.open(int(msg["endpoint"]))
+    return {"midiSources": engine.midi_input.sources()}
+  elif mtype == "selectDownloadFolder":
+    from magenta_rt.torch.download import get_download_root
+
+    _open_folder(get_download_root())
   elif mtype == "log":
     logger.info("[UI] %s", msg.get("value", ""))
+  else:
+    logger.debug("Ignoring unsupported UI message %r", mtype)
   return None
 
 
@@ -262,30 +292,47 @@ def create_app(
   @app.websocket("/ws")
   async def ws_endpoint(ws: WebSocket) -> None:
     await ws.accept()
-    stop_push = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    # One sender task, so messages from different sources never interleave.
+    outbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    def send_event(name: str, value: Any) -> None:
+      event = {"kind": "event", "payload": {"name": name, "value": value}}
+      loop.call_soon_threadsafe(outbox.put_nowait, event)
+
+    async def sender() -> None:
+      while True:
+        await ws.send_json(await outbox.get())
 
     async def push_telemetry() -> None:
-      while not stop_push.is_set():
-        try:
-          await ws.send_json({"kind": "state", "payload": engine.get_ui_state()})
-        except Exception:
-          break
+      # Only changes are sent. Resending everything would overwrite what the user
+      # is typing or dragging, because the UI treats each update as authoritative.
+      last: dict[str, Any] = {}
+      while True:
+        now = engine.get_ui_telemetry()
+        changed = {k: v for k, v in now.items() if k not in last or last[k] != v}
+        if changed and outbox.qsize() < 8:  # don't pile up behind a slow client
+          outbox.put_nowait({"kind": "state", "payload": changed})
+          last = now
         await asyncio.sleep(0.05)  # 20 Hz UI telemetry
 
-    push_task = asyncio.create_task(push_telemetry())
+    tasks = [asyncio.create_task(sender()), asyncio.create_task(push_telemetry())]
     try:
       while True:
         raw = await ws.receive_text()
-        msg = json.loads(raw)
-        evt = _handle_ui_message(engine, msg)
-        if evt is not None:
-          await ws.send_json(evt)
-        await ws.send_json({"kind": "state", "payload": engine.get_ui_state()})
+        try:
+          reply = _handle_ui_message(engine, json.loads(raw), send_event)
+        except (KeyError, TypeError, ValueError) as e:
+          logger.warning("Ignoring malformed UI message %.200s: %s", raw, e)
+          continue
+        if reply is not None:
+          outbox.put_nowait({"kind": "state", "payload": reply})
     except WebSocketDisconnect:
       pass
     finally:
-      stop_push.set()
-      push_task.cancel()
+      for task in tasks:
+        task.cancel()
+      await asyncio.gather(*tasks, return_exceptions=True)
 
   if has_built_ui:
     assets_dir = ui_dist_dir / "assets"

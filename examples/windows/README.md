@@ -24,6 +24,21 @@ Budget is **40.0 ms / frame** (25 Hz, `RTF < 1.0`):
 | `mrt2_base` (2.4B, W4A32 g=64, 8 RVQs) | Python CUDA Graph | **28.96 ms** | 28.74 ms | 30.44 ms | 1.80 GB | **REAL-TIME (0.72×)** |
 | `mrt2_base` (2.4B, W4A32 g=64, 8 RVQs) | **Phase B Native C++ (`MagentaRTWindows.exe`)** | **29.01 ms** | 28.27 ms | 31.22 ms | 1.80 GB | **REAL-TIME (0.73×)** |
 
+These numbers predate the fused kernels in `core/cuda` 0.2.0, which have not been timed yet.
+
+## Updating
+
+After pulling changes to `core/cuda`, rebuild it from the **x64 Native Tools Command Prompt for VS 2022**:
+
+```bat
+.venv\Scripts\activate.bat
+set DISTUTILS_USE_SDK=1
+set TORCH_CUDA_ARCH_LIST=6.1+PTX
+pip install --no-build-isolation --force-reinstall --no-deps ./core/cuda
+```
+
+`bench_cuda.py` prints whether the fused kernels are in use. Without them everything still runs, only slower.
+
 ## Quick Start
 
 Open **x64 Native Tools Command Prompt for VS 2022** in the repo root and run:

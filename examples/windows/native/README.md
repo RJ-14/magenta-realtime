@@ -1,11 +1,13 @@
 # Magenta RealTime — Native Windows Standalone App (Phase B)
 
-Zero-Python runtime C++20 / CUDA standalone executable (`MagentaRTWindows.exe`) combining:
+C++20 / CUDA standalone executable (`MagentaRTWindows.exe`) combining:
 - **Pascal (`sm_61`) W4A32/W8A32 + fused RMSNorm/KV-update CUDA kernels** (`core/cuda/`)
 - **LibTorch C++ CUDA Graph** 1-frame streaming execution (auto-discovered from `.venv` — no separate LibTorch download!)
-- **Native Windows WASAPI** 48 kHz stereo float32 audio (`wasapi_audio.h`, MMCSS Pro Audio priority, lock-free `RingBuffer`)
+- **Native Windows WASAPI** 48 kHz stereo float32 audio (`wasapi_audio.h`, MMCSS Pro Audio priority, lock-free `StereoRing`)
 - **Native Windows WinMM MIDI** input (`winmm_midi.h`, onset-latching `MidiNoteTracker`)
 - **Microsoft Edge WebView2** native desktop window hosting the official macOS MRT2 React UI (`examples/mrt2/ui/dist`)
+
+Generation runs entirely in C++. Text prompts and model downloads start a Python helper from the repo's `.venv`; without it the app still plays, but prompts keep the current style.
 
 ## 1. Export a Quantized `.pt` Model (One-Time, from `.venv`)
 
@@ -30,6 +32,8 @@ python magenta_rt\torch\export_libtorch.py ^
     --bits 4 --group-size 64 --active-codebooks 8 ^
     --output exports\mrt2_base_w4a32_q8.pt
 ```
+
+Models exported before `core/cuda` 0.2.0 still load, but must be exported again to use the faster fused kernels.
 
 *(You can omit `--checkpoint` if you just want to test build + C++ benchmark speed first.)*
 

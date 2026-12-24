@@ -30,10 +30,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-try:
-  import magenta_rt_cuda as _cuda_ops
-except ImportError:
-  _cuda_ops = None
+from . import cuda_ops
+from .quantize import QuantizedLinear, concat_linears
 
 
 # 1.0 / softplus(0.0) = 1.0 / ln(2) — matches sequence_layers.jax.attention.common
@@ -49,17 +47,21 @@ class RMSNorm(nn.Module):
     self.scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
-    if _cuda_ops is not None and x.is_cuda and x.dtype == torch.float32:
-      magentart_ns = getattr(torch.ops, "magentart", None)
-      if magentart_ns is not None and hasattr(magentart_ns, "rmsnorm"):
-        return magentart_ns.rmsnorm(x, self.scale, self.eps)
-      if hasattr(_cuda_ops, "rmsnorm"):
-        return _cuda_ops.rmsnorm(x, self.scale, self.eps)
+    ops = cuda_ops.basic_ops(x)
+    if ops is not None:
+      return ops.rmsnorm(x, self.scale, self.eps)
     orig_dtype = x.dtype
     x_f32 = x.to(torch.float32)
     rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
     y = x_f32 * rms * self.scale.to(torch.float32)
     return y.to(orig_dtype)
+
+  def forward_add(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+    """Computes ``residual + norm(x)``, in one kernel on CUDA."""
+    ops = cuda_ops.fused_ops(x)
+    if ops is not None:
+      return ops.rmsnorm_add(x, self.scale, residual, self.eps)
+    return residual + self.forward(x)
 
 
 class Fp32LayerNorm(nn.Module):
@@ -134,16 +136,19 @@ class KVCache:
   """Fixed-shape rolling KV cache for CUDA-Graph-safe streaming attention.
 
   Shapes:
-    k:    ``[B, max_past_horizon, H, D_h]``
-    v:    ``[B, max_past_horizon, H, D_h]``
-    mask: ``[B, max_past_horizon]`` (bool, True = valid cached position)
+    k:    ``[B, H, C, D_h]`` with capacity ``C = max_past_horizon + 1``
+    v:    ``[B, H, C, D_h]``
+    mask: ``[B, C]`` (bool, True = valid cached position)
     pos:  ``[1]`` int64 (current timestep counter, used when RoPE is enabled)
+
+  ``mask`` and ``pos`` are ``None`` for caches created with ``init_static_cache``,
+  which only work with an explicit ``static_pos``.
   """
 
   k: torch.Tensor
   v: torch.Tensor
-  mask: torch.Tensor
-  pos: torch.Tensor
+  mask: torch.Tensor | None
+  pos: torch.Tensor | None
 
   def clone(self) -> "KVCache":
     return KVCache(
@@ -255,6 +260,72 @@ class StreamingAttentionResidual(nn.Module):
     else:
       self.sink_scalars = None
 
+    # Populated by finalize_for_inference().
+    self.qkv_proj: nn.Module | None = None
+    self.kv_proj: nn.Module | None = None
+    self.register_buffer("q_scale", None, persistent=False)
+    self.register_buffer("rope_inv_freq", None, persistent=False)
+
+  @torch.no_grad()
+  def finalize_for_inference(self) -> None:
+    """Merges projections and precomputes constants once weights are final.
+
+    Call after loading and quantizing: Q/K/V read the same input, so they become
+    a single matrix-vector product. Enables the fused CUDA attention kernel.
+    """
+    if self.q_scale is not None:
+      return
+    if self.is_cross_attention:
+      self.kv_proj = concat_linears([self.k_proj, self.v_proj])
+      if self.kv_proj is not None:
+        self.k_proj = self.v_proj = None
+    else:
+      self.qkv_proj = concat_linears([self.q_proj, self.k_proj, self.v_proj])
+      if self.qkv_proj is not None:
+        self.q_proj = self.k_proj = self.v_proj = None
+
+    device = self.pre_norm.scale.device
+    ones = torch.ones(1, 1, 1, self.dim_per_head, device=device, dtype=torch.float32)
+    self.q_scale = self._scale_queries(ones).reshape(-1).clone()
+    if self.use_rope:
+      half = self.dim_per_head // 2
+      exponents = torch.arange(half, device=device, dtype=torch.float64) * (2.0 / self.dim_per_head)
+      self.rope_inv_freq = 10000.0 ** -exponents
+
+  def _project(
+      self, h: torch.Tensor, kv_in: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if self.qkv_proj is not None:
+      q, k, v = self.qkv_proj(h).chunk(3, dim=-1)
+      return q, k, v
+    q = self.q_proj(h)
+    if self.kv_proj is not None:
+      k, v = self.kv_proj(kv_in).chunk(2, dim=-1)
+      return q, k, v
+    return q, self.k_proj(kv_in), self.v_proj(kv_in)
+
+  def supports_fused_step(self) -> bool:
+    sinks = 1 if self.use_sink_scalars else self.num_sink_embeddings
+    return (
+        self.q_scale is not None
+        and self.logits_soft_cap is None
+        and not (self.use_sink_scalars and self.num_sink_embeddings > 0)
+        and self.dim_per_head <= cuda_ops.MAX_ATTENTION_DIM
+        and self.max_past_horizon + 1 + sinks <= cuda_ops.MAX_ATTENTION_ROWS
+    )
+
+  def init_static_cache(
+      self, batch_size: int, device: torch.device, dtype: torch.dtype = torch.float32
+  ) -> KVCache:
+    """Uninitialized cache for callers that pass ``static_pos`` to ``step``."""
+    shape = (batch_size, self.num_heads, self.max_past_horizon + 1, self.dim_per_head)
+    return KVCache(
+        k=torch.empty(shape, device=device, dtype=dtype),
+        v=torch.empty(shape, device=device, dtype=dtype),
+        mask=None,
+        pos=None,
+    )
+
   def init_cache(
       self,
       batch_size: int,
@@ -290,8 +361,12 @@ class StreamingAttentionResidual(nn.Module):
       cache: KVCache,
       source: torch.Tensor | None = None,
       dropout_alpha: torch.Tensor | None = None,
+      static_pos: int | None = None,
   ) -> tuple[torch.Tensor, KVCache]:
     """Single-frame streaming step: ``x`` is ``[B, 1, D]``.
+
+    ``static_pos`` is the step's position when it is known up front (the depth
+    decoder's codebook index); it lets the fused kernel skip all counter state.
 
     Uses [B, H, C, D_h] circular ring buffer + fused CUDA update + direct
     ``torch.matmul`` (zero einsum, zero permute, CUDA-Graph safe).
@@ -303,10 +378,29 @@ class StreamingAttentionResidual(nn.Module):
     kv_in = source if self.is_cross_attention else h
     assert kv_in is not None
 
+    q, k_new, v_new = self._project(h, kv_in)
+
+    ops = cuda_ops.fused_ops(cache.k)
+    if ops is not None and dropout_alpha is None and self.supports_fused_step():
+      ctx = ops.attention_step(
+          q, k_new, v_new,
+          cache.k, cache.v,
+          None if static_pos is not None else cache.mask,
+          None if static_pos is not None else cache.pos,
+          self.q_scale,
+          self.sink_key_embeddings, self.sink_value_embeddings, self.sink_scalars,
+          self.rope_inv_freq,
+          float(self.dad_rate or 0.0) if self.dad_alpha is not None else 0.0,
+          float(self.dad_alpha or 1.0),
+          -1 if static_pos is None else int(static_pos),
+      )
+      return self.post_norm.forward_add(self.out_proj(ctx), x), cache
+
+    assert cache.pos is not None, "static caches need the fused CUDA kernel"
     # Directly view [B, 1, H*D_h] -> [B, H, 1, D_h] (zero transpose/permute for T=1!)
-    q = self.q_proj(h).view(B, self.num_heads, 1, self.dim_per_head)
-    k_new = self.k_proj(kv_in).view(B, self.num_heads, 1, self.dim_per_head)
-    v_new = self.v_proj(kv_in).view(B, self.num_heads, 1, self.dim_per_head)
+    q = q.reshape(B, self.num_heads, 1, self.dim_per_head)
+    k_new = k_new.reshape(B, self.num_heads, 1, self.dim_per_head)
+    v_new = v_new.reshape(B, self.num_heads, 1, self.dim_per_head)
 
     if self.use_rope:
       # _apply_rope_step expects [B, T, H, D_h]; for T=1, view is zero-copy!
@@ -320,19 +414,9 @@ class StreamingAttentionResidual(nn.Module):
     capacity = self.max_past_horizon + 1
     write_idx = torch.remainder(cache.pos, capacity) if (self.dad_rate is not None and self.dad_rate > 0.0) else None
 
-    if _cuda_ops is not None and cache.k.is_cuda and cache.k.dtype == torch.float32:
-      magentart_ns = getattr(torch.ops, "magentart", None)
-      if magentart_ns is not None and hasattr(magentart_ns, "kv_cache_update"):
-        magentart_ns.kv_cache_update(cache.k, cache.v, cache.mask, cache.pos, k_new, v_new)
-      elif hasattr(_cuda_ops, "kv_cache_update"):
-        _cuda_ops.kv_cache_update(cache.k, cache.v, cache.mask, cache.pos, k_new, v_new)
-      else:
-        slot = torch.remainder(cache.pos, capacity)
-        new_valid = torch.ones((B, 1), device=x.device, dtype=torch.bool)
-        cache.k.index_copy_(2, slot, k_new)
-        cache.v.index_copy_(2, slot, v_new)
-        cache.mask.index_copy_(1, slot, new_valid)
-        cache.pos.add_(1)
+    basic = cuda_ops.basic_ops(cache.k)
+    if basic is not None:
+      basic.kv_cache_update(cache.k, cache.v, cache.mask, cache.pos, k_new, v_new)
     else:
       slot = torch.remainder(cache.pos, capacity)
       new_valid = torch.ones((B, 1), device=x.device, dtype=torch.bool)
@@ -393,8 +477,7 @@ class StreamingAttentionResidual(nn.Module):
     # For T=1, [B, H, 1, D_h] reshaped to [B, 1, H*D_h] is zero-copy!
     ctx_flat = ctx.reshape(B, 1, self.num_heads * self.dim_per_head).to(x.dtype)
     out = self.out_proj(ctx_flat)
-    out = self.post_norm(out)
-    return x + out, cache
+    return self.post_norm.forward_add(out, x), cache
 
 
 class TransformerFFNResidual(nn.Module):
@@ -417,6 +500,9 @@ class TransformerFFNResidual(nn.Module):
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     h = self.pre_norm(x)
+    if not self.gated and isinstance(self.ffn_layer1, QuantizedLinear):
+      h = self.ffn_layer1.forward_gelu(h)
+      return self.post_norm.forward_add(self.ffn_layer2(h), x)
     h = self.ffn_layer1(h)
     if self.gated:
       feat, gate = h.chunk(2, dim=-1)
@@ -424,8 +510,7 @@ class TransformerFFNResidual(nn.Module):
     else:
       h = F.gelu(h, approximate="tanh")
     h = self.ffn_layer2(h)
-    h = self.post_norm(h)
-    return x + h
+    return self.post_norm.forward_add(h, x)
 
 
 class TransformerBlock(nn.Module):
@@ -509,9 +594,12 @@ class TransformerBlock(nn.Module):
       cache: tuple[KVCache, KVCache | None],
       source: torch.Tensor | None = None,
       dropout_alpha: torch.Tensor | None = None,
+      static_pos: int | None = None,
   ) -> tuple[torch.Tensor, tuple[KVCache, KVCache | None]]:
     sa_cache, ca_cache = cache
-    x, sa_cache = self.self_attention.step(x, sa_cache, dropout_alpha=dropout_alpha)
+    x, sa_cache = self.self_attention.step(
+        x, sa_cache, dropout_alpha=dropout_alpha, static_pos=static_pos
+    )
     if self.cross_attention is not None:
       assert ca_cache is not None and source is not None
       x, ca_cache = self.cross_attention.step(x, ca_cache, source=source)
@@ -571,15 +659,38 @@ class TransformerStack(nn.Module):
   ) -> list[tuple[KVCache, KVCache | None]]:
     return [layer.init_cache(batch_size, device, dtype) for layer in self.layers]
 
+  def init_static_cache(
+      self,
+      batch_size: int,
+      device: torch.device,
+      dtype: torch.dtype = torch.float32,
+  ) -> list[tuple[KVCache, KVCache | None]]:
+    """Caches for a self-attention-only stack stepped with explicit ``static_pos``.
+
+    Falls back to regular zeroed caches when the fused kernel is unavailable.
+    """
+    probe = self.layers[0].self_attention.pre_norm.scale
+    if cuda_ops.fused_ops(probe) is None or not all(
+        layer.self_attention.supports_fused_step() for layer in self.layers
+    ):
+      return self.init_cache(batch_size, device, dtype)
+    return [
+        (layer.self_attention.init_static_cache(batch_size, device, dtype), None)
+        for layer in self.layers
+    ]
+
   def step(
       self,
       x: torch.Tensor,
       caches: list[tuple[KVCache, KVCache | None]],
       source: torch.Tensor | None = None,
       dropout_alpha: torch.Tensor | None = None,
+      static_pos: int | None = None,
   ) -> tuple[torch.Tensor, list[tuple[KVCache, KVCache | None]]]:
     new_caches = []
     for layer, cache in zip(self.layers, caches):
-      x, new_cache = layer.step(x, cache, source=source, dropout_alpha=dropout_alpha)
+      x, new_cache = layer.step(
+          x, cache, source=source, dropout_alpha=dropout_alpha, static_pos=static_pos
+      )
       new_caches.append(new_cache)
     return x, new_caches

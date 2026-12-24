@@ -54,11 +54,13 @@ from magenta_rt.config import (
     XXL_SHALLOW,
     XXL_SHALLOW_10,
 )
+from . import cuda_ops
 from .quantize import QuantizedLinear
 from .transformer import (
     Fp32LayerNorm,
     KVCache,
     MultiChannelEmbedding,
+    StreamingAttentionResidual,
     TransformerStack,
 )
 
@@ -392,7 +394,18 @@ class Depthformer(nn.Module):
     self.to_logits = nn.Linear(depth_dim, config.target_vocab_size, bias=True)
 
   def _embed_target_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
-    return self.decoder_embedding(tokens.to(torch.long)) * self.embed_scale
+    return self.decoder_embedding(tokens) * self.embed_scale  # int32 or int64
+
+  def finalize_for_inference(self) -> "Depthformer":
+    """Prepares a loaded (and optionally quantized) model for streaming.
+
+    Must run after weights are loaded and quantized, and before any state is
+    created, CUDA Graph captured, or TorchScript traced.
+    """
+    for module in self.modules():
+      if isinstance(module, StreamingAttentionResidual):
+        module.finalize_for_inference()
+    return self
 
   def _logits_window(self, hidden: torch.Tensor, start: int, end: int) -> torch.Tensor:
     """Computes only the active codebook rows ``[start, end)`` of ``to_logits``."""
@@ -431,10 +444,23 @@ class Depthformer(nn.Module):
   ) -> torch.Tensor:
     """Samples token index in ``[min_valid, min_valid + codebook_size)``.
 
-    ``logits`` has shape ``[B, 1, codebook_size]`` in float32.
+    ``logits`` has shape ``[B, 1, codebook_size]`` in float32, before soft-capping.
     CUDA-Graph safe (no data-dependent control flow or Python scalar `.item()`).
     """
     V = logits.shape[-1]
+    if gumbel_noise is None:
+      u = torch.rand_like(logits).clamp_(min=1e-6, max=1.0 - 1e-6)
+      gumbel_noise = -torch.log(-torch.log(u))
+
+    cap = self.config.soft_cap_logits
+    ops = cuda_ops.fused_ops(logits)
+    if ops is not None and V <= cuda_ops.MAX_SAMPLE_VOCAB:
+      return ops.sample_topk(
+          logits, gumbel_noise, temperature, top_k, float(cap or 0.0), min_valid
+      )
+
+    if cap is not None:
+      logits = torch.tanh(logits / cap) * cap
     # Top-k masking using sort (works for dynamic tensor top_k inside CUDA Graphs).
     sorted_logits, _ = torch.sort(logits, dim=-1, descending=False)
     k_clamped = torch.clamp(top_k.to(torch.long), min=1, max=V)
@@ -442,10 +468,6 @@ class Depthformer(nn.Module):
     kth = torch.gather(sorted_logits, dim=-1, index=idx)
     neg_large = torch.finfo(torch.float32).min * 0.5
     filtered = torch.where(logits >= kth, logits, torch.full_like(logits, neg_large))
-
-    if gumbel_noise is None:
-      u = torch.rand_like(filtered).clamp_(min=1e-6, max=1.0 - 1e-6)
-      gumbel_noise = -torch.log(-torch.log(u))
 
     temp = temperature.to(torch.float32).view(-1, 1, 1)
     noisy = filtered + gumbel_noise * temp
@@ -508,7 +530,7 @@ class Depthformer(nn.Module):
     )
 
     # 3. Depth decoder autoregressive loop over Q codebooks
-    depth_caches = self.depth_transformer.init_cache(B, device, dtype)
+    depth_caches = self.depth_transformer.init_static_cache(B, device, dtype)
     depth_in = temporal_out  # [B, 1, D_temp]
     num_active = self.config.num_active_codebooks or self.config.num_codebooks
     samples: list[torch.Tensor] = []
@@ -518,13 +540,9 @@ class Depthformer(nn.Module):
       max_valid = min_valid + self.config.codebook_size
 
       h = self.depth_input_adapter(depth_in)
-      h, depth_caches = self.depth_transformer.step(h, depth_caches)
+      h, depth_caches = self.depth_transformer.step(h, depth_caches, static_pos=q)
       h = self.final_ln(h)
       logits = self._logits_window(h, min_valid, max_valid).to(torch.float32)
-
-      if self.config.soft_cap_logits is not None:
-        cap = self.config.soft_cap_logits
-        logits = torch.tanh(logits / cap) * cap
 
       noise_q = None if gumbel_noise is None else gumbel_noise[q]
       tok_q = self._sample_window_logits(logits, min_valid, temp_t, topk_t, noise_q)

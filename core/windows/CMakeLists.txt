@@ -15,9 +15,9 @@
 # Phase B: Native Windows C++20 + CUDA (Pascal sm_61+) inference core library.
 # Reuses:
 #   - core/cuda/w4a32_gemv.cu        (Pascal W4A32/W8A32 + fused RMSNorm/KV kernels)
+#   - core/cuda/fused_ops.cu         (fused attention step + top-k sampling kernels)
 #   - core/cuda/torch_library_ops.cpp (TORCH_LIBRARY(magentart) op registration)
 #   - core/src/midi_note_tracker.cpp
-#   - core/include/magentart/ring_buffer.h
 
 cmake_minimum_required(VERSION 3.24)
 project(magentart_windows_core LANGUAGES CXX CUDA)
@@ -51,6 +51,7 @@ endif()
 set(_CORE_SOURCES
     cuda_realtime_runner.cpp
     "${MAGENTART_ROOT}/core/cuda/w4a32_gemv.cu"
+    "${MAGENTART_ROOT}/core/cuda/fused_ops.cu"
     "${MAGENTART_ROOT}/core/src/midi_note_tracker.cpp"
 )
 
@@ -66,6 +67,11 @@ target_include_directories(magentart_windows_core PUBLIC
     "${MAGENTART_ROOT}/core/src"
     "${MAGENTART_ROOT}/core/cuda"
 )
+
+if(WIN32)
+  target_compile_definitions(magentart_windows_core PUBLIC NOMINMAX)
+  target_link_libraries(magentart_windows_core PUBLIC winmm shell32)
+endif()
 
 if(_HAS_LIBTORCH)
   message(STATUS "magentart_windows_core: Linking LibTorch from ${Torch_DIR}")

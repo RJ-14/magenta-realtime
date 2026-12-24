@@ -69,13 +69,17 @@ int main(int argc, char** argv) {
   std::cout << "=== Magenta RealTime Windows Native Host (Phase B) ===\n";
 
   if (!download_model.empty()) {
-    std::string py = std::filesystem::exists(".venv/Scripts/python.exe")
-                         ? ".venv\\Scripts\\python.exe"
-                         : "python";
-    std::string cmd = py + " -m magenta_rt.torch.download " + download_model + " --export";
-    std::cout << "[Download] Running: " << cmd << "\n";
-    int rc = std::system(cmd.c_str());
-    if (rc != 0) {
+    auto command = magentart::windows::CudaRealtimeRunner::default_python_command();
+    for (const char* arg : {"-m", "magenta_rt.torch.download", download_model.c_str(), "--export"}) {
+      command.emplace_back(arg);
+    }
+    magentart::windows::ChildProcess download;
+    if (!download.start(command)) {
+      std::cerr << "[Download] Could not start Python\n";
+      return 1;
+    }
+    for (std::string line; download.read_line(line);) std::cout << line << "\n" << std::flush;
+    if (const int rc = download.wait(); rc != 0) {
       std::cerr << "[Download] Failed with exit code " << rc << "\n";
       return 1;
     }
@@ -101,26 +105,27 @@ int main(int argc, char** argv) {
 
 #ifdef _WIN32
   magentart::windows::WinMmMidiInput midi;
-  if (!runner.is_a2a()) {
-    auto midi_devs = magentart::windows::WinMmMidiInput::list_devices();
-    if (!midi_devs.empty()) {
-      std::cout << "[WinMM] Opening MIDI input 0: " << midi_devs[0] << "\n";
-      midi.open(0, [&](int pitch, bool on) {
-        if (on) runner.note_on(pitch);
-        else runner.note_off(pitch);
-      });
-    } else {
-      std::cout << "[WinMM] No MIDI input devices detected.\n";
-    }
-  }
+  const auto open_midi = [&](int device) {
+    return midi.open(static_cast<UINT>(device), [&](int pitch, bool on) {
+      if (on) runner.note_on(pitch);
+      else runner.note_off(pitch);
+    });
+  };
+  const auto midi_devs = magentart::windows::WinMmMidiInput::list_devices();
+  if (midi_devs.empty()) std::cout << "[WinMM] No MIDI input devices detected.\n";
+  const bool midi_open = !midi_devs.empty() && open_midi(0);
+  if (midi_open) std::cout << "[WinMM] Opened MIDI input 0: " << midi_devs[0] << "\n";
+  runner.set_midi_sources(midi_devs, midi_open ? 0 : -1, open_midi);
 
   magentart::windows::WasapiAudioInput audio_in;
+  // The input stays open so that switching to an MRT3 model in the UI works too;
+  // the runner ignores it for MRT2 models.
+  audio_in.start([&](const float* in, std::size_t frames) {
+    if (runner.is_a2a()) runner.write_input_audio_interleaved(in, frames);
+  });
   if (runner.is_a2a()) {
     std::cout << "[MRT3] Audio-to-Audio mode active (role=" << role_name
               << "). Use headphones!\n";
-    audio_in.start([&](const float* in, std::size_t frames) {
-      runner.write_input_audio_interleaved(in, frames);
-    });
   }
 
   magentart::windows::WasapiAudioOutput audio;

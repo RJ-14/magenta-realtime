@@ -51,7 +51,6 @@ from magenta_rt.torch.depthformer import (
     convert_from_unique_codes,
 )
 from magenta_rt.torch.load_weights import load_checkpoint_weights
-from magenta_rt.torch.quantize import quantize_model
 from magenta_rt.torch.spectrostream import SpectroStreamState
 from magenta_rt.torch.system import MagentaRTTorchSampler
 from magenta_rt.torch.transformer import KVCache
@@ -330,9 +329,7 @@ def export_torchscript(
   if checkpoint_path is not None:
     load_checkpoint_weights(sampler.depthformer, sampler.spectrostream, checkpoint_path)
 
-  sampler.to(device)
-  if bits is not None:
-    quantize_model(sampler.depthformer, bits=bits, group_size=group_size)
+  sampler.prepare_for_inference(device, bits=bits, group_size=group_size)
 
   num_in_ch = sampler.config.input_num_channels
   num_q = sampler.config.num_codebooks

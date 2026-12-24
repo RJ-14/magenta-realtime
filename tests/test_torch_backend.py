@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import numpy as np
 import pytest
 import torch
@@ -180,18 +183,119 @@ def test_windows_server_websocket_bridge():
     with client.websocket_connect("/ws") as ws:
       ws.send_json({"type": "param", "index": 0, "value": 1.35})
       ws.send_json({"type": "kbdNote", "note": 60, "on": True})
-      # Drain state messages until we see updated temperature & active note
-      seen_update = False
-      for _ in range(5):
+      ws.send_json({"type": "param", "index": "bogus", "value": None})  # must not disconnect
+      ws.send_json({"type": "textPrompts", "value": [{"text": "jazz", "weight": 1.0}], "seq": 7})
+      ws.send_json({"type": "uiReady"})
+      events, full_states = [], []
+      for _ in range(40):
         msg = ws.receive_json()
-        if msg.get("kind") == "state":
-          st = msg["payload"]
-          if abs(st["params"]["0"] - 1.35) < 1e-4 and 60 in st["activeNotes"]:
-            seen_update = True
-            break
-      assert seen_update
+        if msg["kind"] == "event":
+          events.append(msg["payload"])
+        elif "params" in msg["payload"]:
+          full_states.append(msg["payload"])
+        else:
+          # Periodic updates must not carry anything the user may be editing.
+          assert "textPrompts" not in msg["payload"]
+        if events and full_states:
+          break
+      assert events == [{"name": "promptsApplied", "value": 7}]
+      (state,) = full_states
+      assert state["params"]["temperature"] == pytest.approx(1.35)
+      assert state["textPrompts"] == [{"text": "jazz", "weight": 1.0}]
+      assert 60 in state["activeNotes"]
   finally:
     engine.stop()
+
+
+@pytest.fixture
+def tiny_engine():
+  engine = TorchRealtimeEngine(
+      model_name="mrt2_tiny", device="cpu", bits=4, use_cuda_graph=False, enable_audio=False
+  )
+  yield engine
+  engine.stop()
+
+
+def _wait_for(condition, timeout=20.0):
+  deadline = time.monotonic() + timeout
+  while not condition():
+    assert time.monotonic() < deadline, "timed out"
+    time.sleep(0.005)
+
+
+def test_engine_primes_then_plays_and_stops_clean(tiny_engine):
+  engine = tiny_engine
+  engine.set_param(8, 0)  # smallest buffer
+  engine.start()
+  engine.set_playing(True)
+  _wait_for(lambda: engine.ring_buffer.available >= 2048)
+  assert engine.render_audio(480).shape == (480, 2)
+  assert engine.get_ui_telemetry()["metrics"]["droppedFrames"] == 0
+  engine.set_playing(False)
+  time.sleep(0.3)  # a frame that was in flight must not reach the cleared buffer
+  assert engine.ring_buffer.available == 0
+  assert not engine.render_audio(480).any()
+
+
+def test_engine_resets_only_on_the_inference_thread(tiny_engine):
+  engine = tiny_engine
+  threads = []
+  original = engine.system.reset
+  engine.system.reset = lambda: (threads.append(threading.current_thread().name), original())
+  engine.start()
+  engine.set_playing(True)
+  engine.set_param(31, 1.0)
+  _wait_for(lambda: threads)
+  assert threads == ["mrt-inference"]
+
+
+def test_engine_applies_only_the_newest_prompt(tiny_engine):
+  engine = tiny_engine
+  seen, applied = [], []
+  gate = threading.Event()
+
+  def slow_encode(prompts):
+    seen.append(prompts[0]["text"])
+    gate.wait(5.0)
+    return [len(seen)] * 12
+
+  engine.musiccoca.encode_weighted_prompts = slow_encode
+  engine.start()
+  engine.set_text_prompts([{"text": "a", "weight": 1.0}], lambda: applied.append("a"))
+  _wait_for(lambda: seen == ["a"])
+  for text in "bcd":
+    engine.set_text_prompts([{"text": text, "weight": 1.0}], lambda t=text: applied.append(t))
+  gate.set()
+  _wait_for(lambda: applied == ["a", "b", "c", "d"])
+  assert seen == ["a", "d"]
+  assert engine._musiccoca_tokens == [2] * 12
+
+
+def test_output_gain_glides_and_midi_gate_follows_notes(tiny_engine):
+  engine = tiny_engine
+  engine._playing = engine._primed = True
+  engine.ring_buffer.write(np.ones((4800, 2), dtype=np.float32))
+  first = engine.render_audio(480)[:, 0]
+  assert first[0] == 0.0 and first[-1] == pytest.approx(0.5)
+  assert np.abs(np.diff(first)).max() < 0.01
+  engine.set_param(45, 1.0)  # MIDI gate without notes held: fades to silence
+  assert engine.render_audio(480)[-1, 0] == pytest.approx(0.0)
+  engine.note_event(60, True)
+  assert engine.render_audio(480)[-1, 0] == pytest.approx(0.5)
+
+
+@torch.no_grad()
+def test_refined_4bit_quantization_is_never_worse():
+  torch.manual_seed(0)
+  w = torch.randn(64, 256) ** 3
+  w[3] = 0.25  # constant row
+  def group_error(refine):
+    packed = pack_affine_weights(w, bits=4, group_size=32, refine=refine)
+    err = unpack_affine_weights(*packed, bits=4, group_size=32) - w
+    return err.reshape(64, 8, 32).pow(2).sum(-1)
+  plain, refined = group_error(False), group_error(True)
+  assert (refined <= plain + 1e-6).all()
+  assert refined.sum() < 0.95 * plain.sum()
 
 
 def test_torchscript_export_roundtrip(tmp_path):

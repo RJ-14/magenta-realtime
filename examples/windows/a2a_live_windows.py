@@ -111,6 +111,9 @@ def run_live(
 
   inputs: queue.Queue[np.ndarray] = queue.Queue()
   outputs: queue.Queue[np.ndarray] = queue.Queue()
+  # One block of cushion, so that a slightly late frame isn't heard as a gap.
+  outputs.put(np.zeros((FRAME_SAMPLES, out_ch), dtype=np.float32))
+  max_backlog = 2  # blocks; anything older is dropped to keep the delay constant
 
   def callback(indata, outdata, frames, time_info, status):
     del frames, time_info
@@ -134,11 +137,16 @@ def run_live(
   print("Use headphones so the model doesn't hear its own output. Ctrl-C to stop.")
 
   recent_in, recent_out, recent_ms = [], [], []
+  skipped = 0
   last_print = time.time()
   with stream:
     try:
       while True:
-        block = np.clip(inputs.get() * gain, -1.0, 1.0)
+        block = inputs.get()
+        while inputs.qsize() > max_backlog:
+          block = inputs.get()
+          skipped += 1
+        block = np.clip(block * gain, -1.0, 1.0)
         t0 = time.perf_counter()
         out = system.step_audio(
             block,
@@ -147,12 +155,13 @@ def run_live(
             temperature=temperature,
             top_k=top_k,
         )
-        if system.device.type == "cuda":
-          torch.cuda.synchronize(system.device)
         recent_ms.append((time.perf_counter() - t0) * 1000.0)
         out = np.clip(0.5 * out, -1.0, 1.0)
         recent_in.append(block)
         recent_out.append(out)
+        while outputs.qsize() > max_backlog:
+          outputs.get_nowait()
+          skipped += 1
         if out_ch == 1:
           outputs.put(out.mean(axis=1, keepdims=True).astype(np.float32))
         else:
@@ -164,7 +173,8 @@ def run_live(
           print(
               f"in {_dbfs(np.concatenate(recent_in)):6.1f} dBFS | "
               f"out {_dbfs(np.concatenate(recent_out)):6.1f} dBFS | "
-              f"{avg_ms:5.1f} ms/frame (RTF {avg_ms / 40.0:.2f}x)"
+              f"{avg_ms:5.1f} ms/frame (RTF {avg_ms / 40.0:.2f}x) | "
+              f"skipped {skipped}"
           )
           recent_in, recent_out, recent_ms = [], [], []
     except KeyboardInterrupt:

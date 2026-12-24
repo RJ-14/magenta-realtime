@@ -46,6 +46,18 @@
 - `SpectroStreamDecoder` on real `mrt2_base.safetensors` with `SILENT_SPECTROSTREAM_TOKENS`: `peak = 1.54e-7` (perfect digital silence).
 - 35-frame `CUDAGraphFrameRunner` vs eager parity (crossing 26-frame KV-cache wrap): `tok_diff = 0`, `wav_diff = 1.13e-5`.
 
+## 2b. Performance & Robustness Pass (Claude, 2026-12-24)
+
+**Not yet timed on the P4000.** The benchmark table above predates this pass. Re-run the benchmarks before quoting new numbers.
+
+- **Kernels (`core/cuda/`, extension version 0.2.0, needs a rebuild):** shorter inner loops in the W4/W8 GEMV, plus fused ops `quantized_linear_gelu`, `rmsnorm_add`, `attention_step` and `sample_topk` (`fused_ops.cu`). The four original ops keep their schemas, so existing `.pt` exports still load, but only a re-export uses the fused ops.
+- **Model (`magenta_rt/torch/`):** `MagentaRTTorchSampler.prepare_for_inference()` quantizes layer by layer (no full FP32 model on the 8 GB card), merges the QKV projections and picks the fused path. `cuda_ops.py` falls back to plain PyTorch when the extension is missing or old. 4-bit quantization now uses a least-squares fit.
+- **Python engine/server:** the inference thread owns the model (reset and model switch no longer race with it), prompts are encoded on their own thread, and the UI gets state once and then only changes.
+- **Native app:** text prompts work through `python -m magenta_rt.torch.prompt_server` (a helper process that needs the `.venv`); a failed model switch keeps the old model; one interleaved ring keeps left and right in step; stop drops queued audio; MIDI source selection and WASAPI device loss are handled.
+- **MRT3** style tokens now keep only the 6 coarsest MusicCoCa levels, like the MLX default. MRT2 still uses all 12 (commit 651a9a1), while the Mac app masks 6. Compare by ear.
+- **Tests without a GPU:** `tests/test_cuda_kernels.py` runs the real `.cu` sources on a CPU simulator against PyTorch, and `tests/test_windows_runner.py` runs the native runner under the address, undefined-behavior and thread sanitizers.
+- **Not checked yet:** any run on a GPU, an MSVC build, the WebView2 window, live audio.
+
 ## 3. Most Recent Fix & Immediate Next Steps
 - **Root cause of earlier echoey / non-musical output:** `mrt2_base` has a 20-second (500-frame) receptive field and sounded echoey/slurred when started from a cold zero KV cache. Adding **100-frame silent prefill** (matching the Mac app's `prefill_silence` using `SILENT_SPECTROSTREAM_TOKENS` via `forced_output`) fixed the offline WAV quality ("pretty good now actually").
 - **Commit `88817e8` (just pushed, NOT YET live-tested by user):** Wired 100-frame silent prefill into `CUDAGraphFrameRunner`, `TorchRealtimeEngine` (startup + `select_model_async`), `export_libtorch.py` (baked into `.pt` `state_*` buffers), and `CudaRealtimeRunner` (snapshots initial buffers on load so `reset_buffers()` restores prefilled state).
