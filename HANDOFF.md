@@ -79,6 +79,9 @@ Average of two alternating 200-frame runs per version, untrained weights, silent
 
 - **Why:** the user heard the fixed `mrt2_base` as "a bit muddy and wandering". The live engine had 0 dropouts in 3 minutes on the P4000 (mean 31.8 ms, slowest 38.4 ms), so stutter is not the cause. Plain W4A32 (g=64) lowers the MusicCoCa prompt match against bfloat16 weights in all 8 combinations of 2 prompts and 4 slider presets (3 clips each): 0.77 to 0.67 on average for piano, 0.84 to 0.79 for funk. Group size 32 costs about 3 ms more and did not clearly help.
 - **What:** `python -m magenta_rt.torch.gptq mrt2_base` ports GPTQ to PyTorch. It records layer inputs while the plain 4-bit model plays 16 fixed styles, then fits each layer and saves `checkpoints/calibrated/mrt2_base_w4_g64.safetensors`. `prepare_for_inference(checkpoint=...)` loads it when bits, group size and checkpoint size match. The packed format and the kernels are unchanged, so speed is too.
+- **Result (cloud CPU, same 24 seeds):** mean prompt match with plain, calibrated and bfloat16 weights was 0.67, 0.77 and 0.77 for "piano arpeggios", and 0.79, 0.85 and 0.84 for "funk bass groove". Calibrated weights beat plain rounding in all 8 combinations.
+- **Settings:** `cfg_musiccoca` 4.4 with temperature 1.1 gave the best prompt match with all three kinds of weights (calibrated: 0.81 piano, 0.88 funk). The defaults are unchanged until the user has compared them by ear.
+- On the P4000, calibrating `mrt2_base` took 17.5 minutes, 31 GB of RAM and 4 GB of VRAM.
 - MRT3 is not supported yet: its calibration needs input audio.
 
 ## 3. Most Recent Fix & Immediate Next Steps

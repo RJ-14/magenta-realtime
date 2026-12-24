@@ -72,7 +72,7 @@ python examples\windows\a2a_live_windows.py --bench 100
 
 ### 2. Run MRT2 Live Real-Time App (Phase A+ Web Server or Phase B Native C++ App)
 
-**Once per model (recommended): calibrate the 4-bit weights.** Plain 4-bit rounding makes MRT2 follow the prompt less well than the full-precision model. Calibration (GPTQ) lets the model play 16 styles, records what every layer sees, and picks 4-bit weights with far less error for those inputs. Format and speed stay the same. It needs about 24 GB of free RAM for `mrt2_base`. Stop the app first.
+**Once per model (recommended): calibrate the 4-bit weights.** Plain 4-bit rounding makes MRT2 follow the prompt less well than the full-precision model. Calibration (GPTQ) lets the model play 16 styles, records what every layer sees, and picks 4-bit weights with far less error for those inputs. Format and speed stay the same. On a P4000 it took 18 minutes for `mrt2_base` and used up to 31 GB of RAM. Stop the app first.
 ```bat
 python -m magenta_rt.torch.gptq mrt2_base
 ```
