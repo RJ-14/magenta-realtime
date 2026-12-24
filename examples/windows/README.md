@@ -88,6 +88,14 @@ python examples\windows\server.py ^
 ```
 Then open **http://127.0.0.1:8765** in Edge/Chrome.
 
+The full interface needs one build (Node.js required); without it the server shows a simple page with the prompt, prompt strength, temperature and top-k:
+```bat
+cd examples
+npm install
+npm --prefix mrt2/ui run build
+```
+If another checkout already has it, add `--ui-dir path\to\examples\mrt2\ui\dist` instead.
+
 **Phase B (Native Windows C++20 Standalone App — WASAPI + WinMM MIDI + WebView2):**
 See [examples/windows/native/README.md](native/README.md).
 

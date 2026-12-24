@@ -117,14 +117,14 @@ _FALLBACK_HTML = """<!doctype html>
   .metric { background: #11141c; padding: 12px; border-radius: 8px; text-align: center; }
   .metric .val { font-size: 20px; font-weight: 700; color: #6ee7b7; }
   .metric .lbl { font-size: 12px; color: #94a3b8; }
-  label { width: 150px; font-size: 14px; color: #cbd5e1; }
+  label { width: 180px; font-size: 14px; color: #cbd5e1; }
   input[type=range] { flex: 1; }
 </style>
 </head>
 <body>
 <div class="card">
   <h1>Magenta RealTime — Windows CUDA Host (Phase A+)</h1>
-  <p style="color:#94a3b8;font-size:13px;">Tip: Run <code>npm --prefix examples/mrt2/ui run build</code> to load the full macOS MRT2 React UI automatically.</p>
+  <p style="color:#94a3b8;font-size:13px;">This is the simple page. For the full interface, build it as described in <code>examples/windows/README.md</code>, or start the server with <code>--ui-dir</code> and a folder that already has it.</p>
   <div class="row">
     <button id="playBtn">Play</button>
     <button id="resetBtn" style="background:#334155;">Reset State</button>
@@ -134,9 +134,9 @@ _FALLBACK_HTML = """<!doctype html>
     <input id="promptInput" type="text" value="warm analog synth pads" />
     <button id="applyPromptBtn">Apply Prompt</button>
   </div>
-  <div class="row"><label>Temperature (<span id="tempVal">1.1</span>)</label><input id="tempSlider" type="range" min="0.2" max="2.0" step="0.05" value="1.1" /></div>
-  <div class="row"><label>Top-K (<span id="topkVal">50</span>)</label><input id="topkSlider" type="range" min="1" max="200" step="1" value="50" /></div>
-  <div class="row"><label>Style CFG (<span id="cfgVal">1.6</span>)</label><input id="cfgSlider" type="range" min="0.0" max="5.0" step="0.2" value="1.6" /></div>
+  <div class="row"><label for="cfgSlider">Prompt strength (<span id="cfgVal">3</span>)</label><input id="cfgSlider" type="range" min="0.0" max="5.0" step="0.1" value="3" /></div>
+  <div class="row"><label for="tempSlider">Temperature (<span id="tempVal">1.3</span>)</label><input id="tempSlider" type="range" min="0.2" max="2.0" step="0.05" value="1.3" /></div>
+  <div class="row"><label for="topkSlider">Top-K (<span id="topkVal">40</span>)</label><input id="topkSlider" type="range" min="1" max="200" step="1" value="40" /></div>
   <div class="metrics">
     <div class="metric"><div class="val" id="mFrameMs">0.0 ms</div><div class="lbl">Frame Time (&lt;40 ms)</div></div>
     <div class="metric"><div class="val" id="mRtf">0.00x</div><div class="lbl">RTF (&lt;1.0 = RT)</div></div>
@@ -273,6 +273,8 @@ def create_app(
 
   index_html_path = ui_dist_dir / "index.html"
   has_built_ui = index_html_path.exists()
+  if not has_built_ui:
+    logger.warning("No built UI in %s; showing the simple page instead", ui_dist_dir)
 
   @app.get("/", response_class=HTMLResponse)
   async def serve_index() -> HTMLResponse:
@@ -359,6 +361,7 @@ def main() -> None:
   parser.add_argument("--active-codebooks", type=int, default=None, help="Active RVQ codebooks (default: all 12; fewer is faster but follows prompts less well).")
   parser.add_argument("--no-cuda-graph", action="store_true", help="Disable CUDA Graph capture.")
   parser.add_argument("--no-audio", action="store_true", help="Disable local audio playback.")
+  parser.add_argument("--ui-dir", type=Path, default=None, help="Folder with a built React UI (default: examples/mrt2/ui/dist).")
   parser.add_argument("--host", default="127.0.0.1")
   parser.add_argument("--port", type=int, default=8765)
   args = parser.parse_args()
@@ -396,7 +399,7 @@ def main() -> None:
   )
   engine.start()
 
-  app = create_app(engine)
+  app = create_app(engine, ui_dist_dir=args.ui_dir)
   logger.info("Open http://%s:%d in your browser (or WebView2).", args.host, args.port)
   try:
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
