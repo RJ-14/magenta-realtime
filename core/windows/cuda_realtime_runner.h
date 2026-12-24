@@ -56,6 +56,13 @@ struct RunnerMetrics {
   uint64_t dropped_frames = 0;
 };
 
+/// File that `python -m magenta_rt.torch.download <model> --export` writes to exports/.
+/// MRT2 files without the "_q12" suffix come from an exporter with wrong attention
+/// sinks, so they are deliberately not picked up.
+inline std::string export_file_name(const std::string& model_name) {
+  return model_name + (model_name == "mrt3_base" ? "_w4a32_q8.pt" : "_w4a32_q12.pt");
+}
+
 class CudaRealtimeRunner {
  public:
   /// ``python_command`` runs the prompt encoder and the model downloader. By

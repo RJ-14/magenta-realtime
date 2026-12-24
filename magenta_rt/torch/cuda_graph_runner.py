@@ -142,6 +142,9 @@ class CUDAGraphFrameRunner:
 
     # Reset again so the captured run doesn't pollute initial state.
     self.reset_state()
+    # cuDNN's benchmark mode tries algorithms with multi-GB workspaces on the first
+    # run; hand that memory back instead of keeping it cached on an 8 GB card.
+    torch.cuda.empty_cache()
     logger.info("CUDA Graph captured successfully.")
 
   @torch.inference_mode()

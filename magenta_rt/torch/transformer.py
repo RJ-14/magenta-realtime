@@ -265,6 +265,7 @@ class StreamingAttentionResidual(nn.Module):
     self.kv_proj: nn.Module | None = None
     self.register_buffer("q_scale", None, persistent=False)
     self.register_buffer("rope_inv_freq", None, persistent=False)
+    self.register_buffer("kernel_sink_keys", None, persistent=False)
 
   @torch.no_grad()
   def finalize_for_inference(self) -> None:
@@ -287,6 +288,10 @@ class StreamingAttentionResidual(nn.Module):
     device = self.pre_norm.scale.device
     ones = torch.ones(1, 1, 1, self.dim_per_head, device=device, dtype=torch.float32)
     self.q_scale = self._scale_queries(ones).reshape(-1).clone()
+    if self.sink_key_embeddings is not None:
+      # Sinks see the unscaled query (see step), but the kernel scales queries for
+      # every row, so undo that here.
+      self.kernel_sink_keys = self.sink_key_embeddings.detach().to(torch.float32) / self.q_scale
     if self.use_rope:
       half = self.dim_per_head // 2
       exponents = torch.arange(half, device=device, dtype=torch.float64) * (2.0 / self.dim_per_head)
@@ -388,7 +393,7 @@ class StreamingAttentionResidual(nn.Module):
           None if static_pos is not None else cache.mask,
           None if static_pos is not None else cache.pos,
           self.q_scale,
-          self.sink_key_embeddings, self.sink_value_embeddings, self.sink_scalars,
+          self.kernel_sink_keys, self.sink_value_embeddings, self.sink_scalars,
           self.rope_inv_freq,
           float(self.dad_rate or 0.0) if self.dad_alpha is not None else 0.0,
           float(self.dad_alpha or 1.0),
@@ -439,10 +444,11 @@ class StreamingAttentionResidual(nn.Module):
     logits = logits.masked_fill(~cache.mask.view(B, 1, 1, capacity), neg_inf)
 
     # Optional attention sinks (zero einsum: transpose sink_k to [1, H, D_h, S]).
+    # As in sequence_layers, the query scale applies to cached keys but not to sinks.
     if self.num_sink_embeddings > 0:
       sink_k_t = self.sink_key_embeddings.to(torch.float32).permute(1, 2, 0).unsqueeze(0)  # [1, H, D_h, S]
       sink_v = self.sink_value_embeddings.to(torch.float32).permute(1, 0, 2).unsqueeze(0)  # [1, H, S, D_h]
-      sink_logits = torch.matmul(q_scaled, sink_k_t)  # [B, H, 1, S]
+      sink_logits = torch.matmul(q.to(torch.float32), sink_k_t)  # [B, H, 1, S]
       logits_all = torch.cat([sink_logits, logits], dim=-1)
       probs_all = F.softmax(logits_all, dim=-1)
       probs_sink = probs_all[..., : self.num_sink_embeddings]

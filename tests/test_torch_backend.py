@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import time
 
@@ -460,3 +461,76 @@ def test_jax_to_torch_parity_depthformer_and_spectrostream():
     )
 
 
+@pytest.mark.parametrize("model_name,frames", [("mrt2_tiny", 32), ("mrt3_base", 56)])
+def test_depthformer_logits_match_jax(model_name, frames):
+  """Compares predictions, not waveforms: forced tokens give equal audio from any model.
+
+  Every parameter is random (attention sinks and query scales start at zero, which
+  hides errors in them), and the sequence is longer than the attention window.
+  """
+  jax = pytest.importorskip("jax")
+  jnp = pytest.importorskip("jax.numpy")
+  sl_jax = pytest.importorskip("sequence_layers.jax")
+  import flax.linen as nn_flax
+  from magenta_rt.config import XS
+  from magenta_rt.jax import model as jax_model
+  from magenta_rt.torch.depthformer import Depthformer, get_depthformer_config
+
+  base = jax_model.MagentaRTA2A if model_name == "mrt3_base" else jax_model.MagentaRTMIDIBase
+  tiny = type("Tiny", (base,), dict(
+      encoder_size=XS, decoder_temporal_size=XS, decoder_depth_size=XS,
+      compute_dtype=jnp.float32, param_dtype=jnp.float32,
+  ))()
+  config = dataclasses.replace(
+      get_depthformer_config(model_name), encoder_spec=XS, temporal_spec=XS, depth_spec=XS
+  )
+
+  rng = np.random.RandomState(0)
+  cond = np.concatenate([
+      rng.randint(0, c.codebook_size, (1, frames, c.rvq_truncation_level)) + c.token_offset
+      for c in config.input_configs
+  ], axis=-1).astype(np.int32)
+  targets = rng.randint(0, 1024, (1, frames, 12)).astype(np.int32) + 6 + np.arange(12, dtype=np.int32) * 1024
+  mask = jnp.ones((1, frames), dtype=jnp.bool_)
+
+  class _Logits(nn_flax.Module):
+    @nn_flax.compact
+    def __call__(self):
+      df = tiny.depthformer_config().make()
+      enc = df.encoder.body(sl_jax.Sequence(jnp.array(cond), mask), training=False)
+      return df.decoder(
+          sl_jax.Sequence(jnp.array(targets), mask), training=False, constants={"source": enc}
+      ).values
+
+  params = nn_flax.unbox(_Logits().init(jax.random.PRNGKey(0))["params"])
+  params = jax.tree_util.tree_map(
+      lambda a: np.asarray(a) + 0.3 * rng.randn(*a.shape).astype(np.float32) * (np.std(a) or 1.0),
+      params,
+  )
+  expected = np.asarray(_Logits().apply({"params": params}))
+
+  model = Depthformer(config).eval()
+  load_depthformer_weights(model, params["depthformer"])
+  model.finalize_for_inference()
+  logits = []
+  sample = model._sample_window_logits
+
+  def capture(window, *args):
+    cap = config.soft_cap_logits
+    logits.append((torch.tanh(window / cap) * cap)[0, 0].numpy())
+    return sample(window, *args)
+
+  model._sample_window_logits = capture
+  state = model.init_state(1, torch.device("cpu"))
+  with torch.no_grad():
+    for t in range(frames):
+      _, state = model.step(
+          torch.from_numpy(cond[:, t : t + 1]), state,
+          forced_output=torch.from_numpy(targets[:, t]),
+      )
+  got = np.stack(logits).reshape(frames, 12, 1024)
+  expected = expected.reshape(frames, 12, -1)
+  expected = np.stack(
+      [expected[:, q, 6 + q * 1024 : 6 + (q + 1) * 1024] for q in range(12)], axis=1
+  )
+  np.testing.assert_allclose(got, expected, atol=5e-3, rtol=1e-3)

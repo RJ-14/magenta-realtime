@@ -672,8 +672,6 @@ class TorchRealtimeEngine:
     self.enable_audio = enable_audio
     self.audio_device = audio_device
 
-    if num_active_codebooks is None and model_name == "mrt2_base":
-      num_active_codebooks = 8
     self.system = self._build_system(
         model_name, self.checkpoint_path, device, group_size, num_active_codebooks
     )
@@ -935,7 +933,7 @@ class TorchRealtimeEngine:
           checkpoint,
           str(self.system.device),
           64 if is_base else (self.group_size or 32),
-          8 if is_base else None,
+          None,
       )
     except Exception:
       logger.exception("Failed to switch model to %s", name)

@@ -84,8 +84,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     if (model_pt.empty()) {
-      const bool is_base = (download_model == "mrt2_base" || download_model == "mrt3_base");
-      model_pt = "exports/" + download_model + (is_base ? "_w4a32_q8.pt" : "_w4a32.pt");
+      model_pt = "exports/" + magentart::windows::export_file_name(download_model);
     }
   }
 

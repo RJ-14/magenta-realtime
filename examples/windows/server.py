@@ -356,7 +356,7 @@ def main() -> None:
   parser.add_argument("--device", type=str, default=None, help="cuda or cpu (default: auto).")
   parser.add_argument("--bits", type=int, default=4, choices=[0, 4, 8], help="Weight quantization bits (0=FP32, 4=W4A32, 8=W8A32).")
   parser.add_argument("--group-size", type=int, default=None, help="Quantization group size (default: 32 for 4-bit, 64 for 8-bit).")
-  parser.add_argument("--active-codebooks", type=int, default=None, help="Active RVQ codebooks (default: 8 for mrt2_base, 12 for mrt2_small).")
+  parser.add_argument("--active-codebooks", type=int, default=None, help="Active RVQ codebooks (default: all 12; fewer is faster but follows prompts less well).")
   parser.add_argument("--no-cuda-graph", action="store_true", help="Disable CUDA Graph capture.")
   parser.add_argument("--no-audio", action="store_true", help="Disable local audio playback.")
   parser.add_argument("--host", default="127.0.0.1")

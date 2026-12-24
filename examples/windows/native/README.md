@@ -24,16 +24,16 @@ python magenta_rt\torch\export_libtorch.py ^
     --model mrt2_small ^
     --checkpoint downloads\checkpoints\mrt2_small.safetensors ^
     --bits 4 ^
-    --output exports\mrt2_small_w4a32.pt
+    --output exports\mrt2_small_w4a32_q12.pt
 
 python magenta_rt\torch\export_libtorch.py ^
     --model mrt2_base ^
     --checkpoint downloads\checkpoints\mrt2_base.safetensors ^
-    --bits 4 --group-size 64 --active-codebooks 8 ^
-    --output exports\mrt2_base_w4a32_q8.pt
+    --bits 4 --group-size 64 --active-codebooks 12 ^
+    --output exports\mrt2_base_w4a32_q12.pt
 ```
 
-Models exported before `core/cuda` 0.2.0 still load, but must be exported again to use the faster fused kernels.
+Export MRT2 models again if your files don't end in `_q12.pt`: older exports contain an attention bug that makes them ignore the prompt.
 
 *(You can omit `--checkpoint` if you just want to test build + C++ benchmark speed first.)*
 
@@ -55,8 +55,8 @@ Make sure `.venv\Lib\site-packages\torch\lib` is on `PATH` (for `torch_cuda.dll`
 set PATH=%CD%\.venv\Lib\site-packages\torch\lib;%PATH%
 
 :: Pure C++ CUDA Graph benchmark:
-build_win\MagentaRTWindows.exe exports\mrt2_base_w4a32_q8.pt --bench 100
+build_win\MagentaRTWindows.exe exports\mrt2_base_w4a32_q12.pt --bench 100
 
 :: Launch native desktop app (WebView2 UI + WASAPI + WinMM MIDI):
-build_win\MagentaRTWindows.exe exports\mrt2_small_w4a32.pt
+build_win\MagentaRTWindows.exe exports\mrt2_small_w4a32_q12.pt
 ```

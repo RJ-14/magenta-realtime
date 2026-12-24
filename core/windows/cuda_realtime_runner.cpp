@@ -591,8 +591,7 @@ void CudaRealtimeRunner::build_mrt3_conditioning(int32_t* out_24) {
 
 namespace {
 std::string resolve_export_pt(const std::string& model_name) {
-  const bool is_base = (model_name == "mrt2_base" || model_name == "mrt3_base");
-  std::filesystem::path p1 = std::filesystem::path("exports") / (model_name + (is_base ? "_w4a32_q8.pt" : "_w4a32.pt"));
+  std::filesystem::path p1 = std::filesystem::path("exports") / export_file_name(model_name);
   if (std::filesystem::exists(p1)) return p1.string();
   std::filesystem::path p2 = std::filesystem::path("exports") / (model_name + ".pt");
   if (std::filesystem::exists(p2)) return p2.string();

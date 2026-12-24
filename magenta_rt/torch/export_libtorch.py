@@ -24,13 +24,13 @@ Usage on Windows (after installing core/cuda):
         --model mrt2_small ^
         --checkpoint downloads/checkpoints/mrt2_small.safetensors ^
         --bits 4 ^
-        --output exports/mrt2_small_w4a32.pt
+        --output exports/mrt2_small_w4a32_q12.pt
 
     python magenta_rt/torch/export_libtorch.py ^
         --model mrt2_base ^
         --checkpoint downloads/checkpoints/mrt2_base.safetensors ^
-        --bits 4 --group-size 64 --active-codebooks 8 ^
-        --output exports/mrt2_base_w4a32_q8.pt
+        --bits 4 --group-size 64 --active-codebooks 12 ^
+        --output exports/mrt2_base_w4a32_q12.pt
 """
 
 from __future__ import annotations

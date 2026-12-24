@@ -67,6 +67,14 @@ Average of two alternating 200-frame runs per version, untrained weights, silent
 - **Checked on the PC:** whole models match on the GPU, and the native app builds and links with MSVC 19.44, CUDA 12.4 and WebView2.
 - **Not checked yet:** launching the native app, live audio, sound quality, a long run with real weights on a warm card, and native timings after this pass.
 
+## 2c. MRT2 Prompt Fix (Claude, 2026-12-24)
+
+- **Root cause of "soundscape" output that ignored the prompt:** the attention sink logits used the scaled query. `sequence_layers` applies the query scale to cached keys only, never to sinks. This affected every self- and cross-attention layer of all MRT2 models. MRT3 uses sink scalars and was not affected.
+- With real `mrt2_small` weights, logit correlation with the MLX model went from about 0.7 to 0.9999. `test_depthformer_logits_match_jax` now compares logits for MRT2 and MRT3. The older JAX test forced every token and compared only audio, so it could not see this.
+- `mrt2_base` now uses all 12 codebooks by default. Skipping 4 feeds index-0 tokens back into the model and weakens prompt following. All 12 averaged 32.7 ms on the P4000 (1,500 frames, slowest 39.8 ms, card at 82 to 86 °C).
+- MusicCoCa similarity between prompt and audio (`mrt2_base`, bfloat16 weights, two 20 s clips each): "piano arpeggios" 0.39 to 0.77, "funk bass groove" 0.33 to 0.83.
+- **Re-export every MRT2 `.pt` file.** The bug is baked into old exports, so new ones have a new name (`mrt2_base_w4a32_q12.pt`) and the old ones are not picked up automatically. `core/cuda` does not need a rebuild for this fix.
+
 ## 3. Most Recent Fix & Immediate Next Steps
 - **Root cause of earlier echoey / non-musical output:** `mrt2_base` has a 20-second (500-frame) receptive field and sounded echoey/slurred when started from a cold zero KV cache. Adding **100-frame silent prefill** (matching the Mac app's `prefill_silence` using `SILENT_SPECTROSTREAM_TOKENS` via `forced_output`) fixed the offline WAV quality ("pretty good now actually").
 - **Commit `88817e8` (just pushed, NOT YET live-tested by user):** Wired 100-frame silent prefill into `CUDAGraphFrameRunner`, `TorchRealtimeEngine` (startup + `select_model_async`), `export_libtorch.py` (baked into `.pt` `state_*` buffers), and `CudaRealtimeRunner` (snapshots initial buffers on load so `reset_buffers()` restores prefilled state).
@@ -74,7 +82,7 @@ Average of two alternating 200-frame runs per version, untrained weights, silent
 ### What to do next with the user:
 1. **Verify live real-time audio quality** after `git pull`:
    - Quick test (no C++ rebuild): `python examples\windows\server.py --model mrt2_base --bits 4 --group-size 64` -> open `http://127.0.0.1:8765`, enter a prompt, press Play.
-   - Native C++ test: re-export `python -m magenta_rt.torch.download mrt2_base --export`, rebuild `cmake --build build_win --config Release`, and launch `build_win\MagentaRTWindows.exe exports\mrt2_base_w4a32_q8.pt`.
+   - Native C++ test: re-export `python -m magenta_rt.torch.download mrt2_base --export`, rebuild `cmake --build build_win --config Release`, and launch `build_win\MagentaRTWindows.exe exports\mrt2_base_w4a32_q12.pt`.
 2. **If `mrt2_base` W4A32 sounds noticeably noisier live than the W8A32 offline WAV:**
    - Either compare against lossless 8-bit `mrt2_small` (`--model mrt2_small --bits 8`, ~22 ms real-time on P4000), or port calibrated 4-bit GPTQ quantization from `magenta_rt/mlx/gptq.py` into `magenta_rt/torch/quantize.py`.
 3. **Verify full interactive features:** on-screen keyboard / MIDI notes, MusicCoCa text prompt blending, Open Folder, `selectModel` hot-swapping, and MRT3 live audio-to-audio accompaniment (`examples/windows/a2a_live_windows.py` and `MagentaRTWindows.exe`).

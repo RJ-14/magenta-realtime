@@ -78,7 +78,7 @@ python examples\windows\server.py ^
     --model mrt2_base ^
     --checkpoint "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\checkpoints\mrt2_base.safetensors" ^
     --resources "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\resources" ^
-    --bits 4 --group-size 64 --active-codebooks 8
+    --bits 4 --group-size 64
 ```
 Then open **http://127.0.0.1:8765** in Edge/Chrome.
 
