@@ -60,7 +60,9 @@ struct RunnerMetrics {
 /// MRT2 files without the "_q12" suffix come from an exporter with wrong attention
 /// sinks, so they are deliberately not picked up.
 inline std::string export_file_name(const std::string& model_name) {
-  return model_name + (model_name == "mrt3_base" ? "_w4a32_q8.pt" : "_w4a32_q12.pt");
+  if (model_name == "mrt3_base") return model_name + "_w4a32_q8.pt";
+  // mrt2_small is fast enough for 8-bit weights; 4-bit makes it ignore the prompt more.
+  return model_name + (model_name == "mrt2_small" ? "_w8a32_q12.pt" : "_w4a32_q12.pt");
 }
 
 class CudaRealtimeRunner {

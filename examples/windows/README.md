@@ -72,7 +72,7 @@ python examples\windows\a2a_live_windows.py --bench 100
 
 ### 2. Run MRT2 Live Real-Time App (Phase A+ Web Server or Phase B Native C++ App)
 
-**Once per model (recommended): calibrate the 4-bit weights.** Plain 4-bit rounding makes MRT2 follow the prompt less well than the full-precision model. Calibration (GPTQ) lets the model play 16 styles, records what every layer sees, and picks 4-bit weights with far less error for those inputs. Format and speed stay the same. On a P4000 it took 18 minutes for `mrt2_base` and used up to 31 GB of RAM. Stop the app first.
+**Once (recommended): calibrate the 4-bit weights of `mrt2_base`.** Plain 4-bit rounding makes it follow the prompt less well than the full-precision model. Calibration (GPTQ) lets the model play 16 styles, records what every layer sees, and picks 4-bit weights with far less error for those inputs. Format and speed stay the same. On a P4000 it took 18 minutes for `mrt2_base` and used up to 31 GB of RAM. Stop the app first.
 ```bat
 python -m magenta_rt.torch.gptq mrt2_base
 ```
@@ -83,9 +83,9 @@ The result goes into `checkpoints\calibrated\` and is used automatically by the 
 python examples\windows\server.py ^
     --model mrt2_base ^
     --checkpoint "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\checkpoints\mrt2_base.safetensors" ^
-    --resources "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\resources" ^
-    --bits 4 --group-size 64
+    --resources "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\resources"
 ```
+The weight format is chosen per model: 8-bit for `mrt2_small`, 4-bit for `mrt2_base`. Use `--bits` and `--group-size` to override it.
 Then open **http://127.0.0.1:8765** in Edge/Chrome.
 
 The full interface needs one build (Node.js required); without it the server shows a simple page with the prompt, prompt strength, temperature and top-k:

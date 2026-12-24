@@ -317,6 +317,15 @@ def concat_linears(
   return merged
 
 
+def model_format(model_name: str) -> tuple[int, int]:
+  """The ``(bits, group_size)`` that sounds best within the P4000's 40 ms per frame.
+
+  ``mrt2_small`` is fast enough for 8-bit, which follows the prompt as well as FP32
+  does; 4-bit clearly hurts it. The base models only reach real time in 4-bit.
+  """
+  return {"mrt2_small": (8, 64), "mrt2_tiny": (4, 32)}.get(model_name, (4, 64))
+
+
 def default_group_size(bits: int) -> int:
   return 32 if bits == 4 else 64
 

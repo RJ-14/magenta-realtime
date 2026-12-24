@@ -57,7 +57,7 @@ from .depthformer import (
     get_depthformer_config,
 )
 from .load_weights import load_checkpoint_weights
-from .quantize import default_group_size, load_calibrated, quantize_model
+from .quantize import default_group_size, load_calibrated, model_format, quantize_model
 from .spectrostream import SpectroStreamDecoder, SpectroStreamState
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,7 @@ logger = logging.getLogger(__name__)
 SAMPLE_RATE = 48_000
 FRAME_SAMPLES = 1920  # 40 ms @ 48 kHz (25 Hz)
 NUM_CHANNELS = 2
+MRT2_MODELS = ("mrt2_small", "mrt2_base", "mrt2_tiny")
 MUSICCOCA_RVQ_LEVELS = 12
 MUSICCOCA_MASKED_TAIL_LEVELS = 0
 # MRT3 is steered by the 6 coarsest style levels (style_rvq_levels=6 in mlx/system.py).
@@ -497,9 +498,12 @@ class WindowsMusicCoCaWrapper:
   def available(self) -> bool:
     return self._backend is not None
 
-  def encode_weighted_prompts(self, prompts: list[dict[str, Any]]) -> list[int]:
-    """Encodes and blends weighted text prompts -> 12 RVQ tokens."""
-    if not self._backend or not prompts:
+  def encode_weighted_prompts(self, prompts: list[dict[str, Any]]) -> list[int] | None:
+    """Encodes and blends weighted text prompts -> 12 RVQ tokens.
+
+    Returns ``None`` when there is no text to encode.
+    """
+    if not self._backend:
       return list(DEFAULT_PIANO_MUSICCOCA_TOKENS)
 
     # Audio prompts carry a file name as text; there is no audio encoder here yet.
@@ -510,7 +514,7 @@ class WindowsMusicCoCaWrapper:
         and float(p.get("weight") or 0.0) > 0.0
     ]
     if not active:
-      return list(DEFAULT_PIANO_MUSICCOCA_TOKENS)
+      return None
 
     embs = []
     weights = []
@@ -666,7 +670,7 @@ class TorchRealtimeEngine:
       checkpoint_path: str | Path | None = None,
       resources_dir: str | Path | None = None,
       device: str | None = None,
-      bits: int | None = 4,
+      bits: int | None = None,
       group_size: int | None = None,
       use_cuda_graph: bool = True,
       enable_audio: bool = True,
@@ -676,14 +680,12 @@ class TorchRealtimeEngine:
     self.model_name = model_name
     self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
     self.resources_dir = Path(resources_dir) if resources_dir else None
-    self.bits = bits
-    self.group_size = group_size
     self.use_cuda_graph = use_cuda_graph
     self.enable_audio = enable_audio
     self.audio_device = audio_device
 
     self.system = self._build_system(
-        model_name, self.checkpoint_path, device, group_size, num_active_codebooks
+        model_name, self.checkpoint_path, device, bits, group_size, num_active_codebooks
     )
     self.musiccoca = WindowsMusicCoCaWrapper(self.resources_dir)
     self.midi_tracker = MidiNoteTracker()
@@ -729,14 +731,19 @@ class TorchRealtimeEngine:
       name: str,
       checkpoint: Path | None,
       device: str | None,
-      group_size: int | None,
-      num_active_codebooks: int | None,
+      bits: int | None = None,
+      group_size: int | None = None,
+      num_active_codebooks: int | None = None,
   ) -> MagentaRTTorchSystem:
+    """``bits`` None picks the best format for the model; 0 means FP32."""
+    if bits is None:
+      bits, best_group_size = model_format(name)
+      group_size = group_size or best_group_size
     system = MagentaRTTorchSystem(
         size=name,
         checkpoint=checkpoint,
         device=device,
-        bits=self.bits,
+        bits=bits or None,
         group_size=group_size,
         use_cuda_graph=self.use_cuda_graph,
         num_active_codebooks=num_active_codebooks,
@@ -865,8 +872,9 @@ class TorchRealtimeEngine:
       self._text_encoder_status = 1
       try:
         tokens = self.musiccoca.encode_weighted_prompts(prompts)
-        with self._params_lock:
-          self._musiccoca_tokens = tokens
+        if tokens is not None:  # like the Mac app, no prompt keeps the last style
+          with self._params_lock:
+            self._musiccoca_tokens = tokens
       except Exception:
         logger.exception("Encoding the prompts failed; keeping the previous style")
       finally:
@@ -919,8 +927,8 @@ class TorchRealtimeEngine:
 
   def select_model_async(self, name: str) -> None:
     """Hot-swaps the active MRT2 model to a locally downloaded checkpoint."""
-    if name not in ("mrt2_small", "mrt2_base", "mrt2_tiny"):
-      logger.warning("select_model: unsupported MRT2 model %r", name)
+    if name not in MRT2_MODELS:
+      logger.warning("This app can't run %r, only the MRT2 models", name)
       return
     self._pending_model = name
 
@@ -930,7 +938,6 @@ class TorchRealtimeEngine:
 
     self._primed = False
     self.ring_buffer.clear()
-    is_base = name == "mrt2_base"
     checkpoint: Path | None = get_checkpoint_path(name)
     if not checkpoint.exists():
       if name != "mrt2_tiny":
@@ -938,13 +945,8 @@ class TorchRealtimeEngine:
         return
       checkpoint = None
     try:
-      self.system = self._build_system(
-          name,
-          checkpoint,
-          str(self.system.device),
-          64 if is_base else (self.group_size or 32),
-          None,
-      )
+      # Formats given at startup were meant for the first model, not for this one.
+      self.system = self._build_system(name, checkpoint, str(self.system.device))
     except Exception:
       logger.exception("Failed to switch model to %s", name)
       return
@@ -958,7 +960,8 @@ class TorchRealtimeEngine:
 
     now = time.monotonic()
     if now - self._local_models_time > 2.0:  # the UI asks 20 times a second
-      self._local_models = list_local_checkpoints()
+      # MRT3 checkpoints share the folder, but they need live audio input.
+      self._local_models = [m for m in list_local_checkpoints() if m in MRT2_MODELS]
       self._local_models_time = now
     return sorted({*self._local_models, self.model_name})
 

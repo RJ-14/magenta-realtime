@@ -23,8 +23,8 @@ Then export `mrt2_small` or `mrt2_base`:
 python magenta_rt\torch\export_libtorch.py ^
     --model mrt2_small ^
     --checkpoint downloads\checkpoints\mrt2_small.safetensors ^
-    --bits 4 ^
-    --output exports\mrt2_small_w4a32_q12.pt
+    --bits 8 --group-size 64 ^
+    --output exports\mrt2_small_w8a32_q12.pt
 
 python magenta_rt\torch\export_libtorch.py ^
     --model mrt2_base ^
@@ -58,5 +58,5 @@ set PATH=%CD%\.venv\Lib\site-packages\torch\lib;%PATH%
 build_win\MagentaRTWindows.exe exports\mrt2_base_w4a32_q12.pt --bench 100
 
 :: Launch native desktop app (WebView2 UI + WASAPI + WinMM MIDI):
-build_win\MagentaRTWindows.exe exports\mrt2_small_w4a32_q12.pt
+build_win\MagentaRTWindows.exe exports\mrt2_small_w8a32_q12.pt
 ```

@@ -349,15 +349,15 @@ def main() -> None:
   parser.add_argument(
       "--model",
       default="mrt2_small",
-      choices=["mrt2_small", "mrt2_base", "mrt2_tiny"],
-      help="Model variant to run (default: mrt2_small).",
+      choices=["mrt2_small", "mrt2_base", "mrt2_tiny", "mrt3_base"],
+      help="MRT2 model to run (default: mrt2_small).",
   )
   parser.add_argument("--checkpoint", type=str, default=None, help="Path to .safetensors checkpoint.")
   parser.add_argument("--resources", type=str, default=None, help="Path to resources/ dir containing musiccoca/.")
   parser.add_argument("--auto-download", action="store_true", help="Automatically download model + MusicCoCa from Hugging Face if missing.")
   parser.add_argument("--device", type=str, default=None, help="cuda or cpu (default: auto).")
-  parser.add_argument("--bits", type=int, default=4, choices=[0, 4, 8], help="Weight quantization bits (0=FP32, 4=W4A32, 8=W8A32).")
-  parser.add_argument("--group-size", type=int, default=None, help="Quantization group size (default: 32 for 4-bit, 64 for 8-bit).")
+  parser.add_argument("--bits", type=int, default=None, choices=[0, 4, 8], help="Weight quantization bits (default: best for the model; 0=FP32).")
+  parser.add_argument("--group-size", type=int, default=None, help="Quantization group size (default: best for the model).")
   parser.add_argument("--active-codebooks", type=int, default=None, help="Active RVQ codebooks (default: all 12; fewer is faster but follows prompts less well).")
   parser.add_argument("--no-cuda-graph", action="store_true", help="Disable CUDA Graph capture.")
   parser.add_argument("--no-audio", action="store_true", help="Disable local audio playback.")
@@ -365,6 +365,11 @@ def main() -> None:
   parser.add_argument("--host", default="127.0.0.1")
   parser.add_argument("--port", type=int, default=8765)
   args = parser.parse_args()
+  if args.model == "mrt3_base":
+    parser.error(
+        "MRT3 plays along with live audio, so it has its own script: "
+        "python examples/windows/a2a_live_windows.py --auto-download"
+    )
 
   logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -391,7 +396,7 @@ def main() -> None:
       checkpoint_path=ckpt,
       resources_dir=res_dir,
       device=args.device,
-      bits=None if args.bits == 0 else args.bits,
+      bits=args.bits,
       group_size=args.group_size,
       use_cuda_graph=not args.no_cuda_graph,
       enable_audio=not args.no_audio,

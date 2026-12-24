@@ -85,6 +85,12 @@ Average of two alternating 200-frame runs per version, untrained weights, silent
 - **P4000 check (6 seeds each):** plain to calibrated 0.71 to 0.81 for piano and 0.81 to 0.83 for funk (the funk gain is within noise); 0.82 and 0.86 with `cfg_musiccoca` 4.4 and temperature 1.1. Calibration does not change the speed: 25.4 ms mean on a cooler card (1690 MHz), about 31 ms once it throttles to 1202 MHz.
 - MRT3 is not supported yet: its calibration needs input audio.
 
+## 2e. Format per Model (Claude, 2026-12-24)
+
+- **`mrt2_small` now runs in 8-bit.** The user heard it as "soundscapey" in 4-bit. Mean prompt match over 6 clips each (cloud CPU; 4-bit g=64, 8-bit, FP32): piano 0.70, 0.75, 0.75; funk 0.78, 0.85, 0.84. `quantize.model_format()` picks the format per model, also when switching models in the UI, which used to keep the first model's group size. The native export is now `mrt2_small_w8a32_q12.pt`.
+- The server UI no longer lists MRT3, which it can't run: MRT3 needs live audio input and has its own script, `a2a_live_windows.py`. The native app does run MRT3.
+- Removing all prompts keeps the last style, like the Mac app. It used to switch to a built-in piano style.
+
 ## 3. Most Recent Fix & Immediate Next Steps
 - **Root cause of earlier echoey / non-musical output:** `mrt2_base` has a 20-second (500-frame) receptive field and sounded echoey/slurred when started from a cold zero KV cache. Adding **100-frame silent prefill** (matching the Mac app's `prefill_silence` using `SILENT_SPECTROSTREAM_TOKENS` via `forced_output`) fixed the offline WAV quality ("pretty good now actually").
 - **Commit `88817e8` (just pushed, NOT YET live-tested by user):** Wired 100-frame silent prefill into `CUDAGraphFrameRunner`, `TorchRealtimeEngine` (startup + `select_model_async`), `export_libtorch.py` (baked into `.pt` `state_*` buffers), and `CudaRealtimeRunner` (snapshots initial buffers on load so `reset_buffers()` restores prefilled state).

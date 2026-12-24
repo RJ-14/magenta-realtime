@@ -272,6 +272,51 @@ def test_engine_applies_only_the_newest_prompt(tiny_engine):
   assert engine._musiccoca_tokens == [2] * 12
 
 
+
+def test_removing_all_prompts_keeps_the_style(tiny_engine):
+  engine = tiny_engine
+  engine.musiccoca._backend = object()  # would fail if anything were encoded
+  engine._musiccoca_tokens = [7] * 12
+  engine.start()
+  for prompts in ([], [{"text": " ", "weight": 1.0}], [{"text": "a", "weight": 0.0}]):
+    done = threading.Event()
+    engine.set_text_prompts(prompts, done.set)
+    assert done.wait(10.0)
+    assert engine._musiccoca_tokens == [7] * 12
+
+
+def test_model_list_and_format_per_model(tiny_engine, tmp_path, monkeypatch):
+  from magenta_rt.torch import download, system
+
+  names = ("mrt2_small", "mrt2_base", "mrt3_base")
+  monkeypatch.setattr(download, "list_local_checkpoints", lambda: list(names))
+  assert tiny_engine.get_ui_state()["localModels"] == ["mrt2_base", "mrt2_small", "mrt2_tiny"]
+  tiny_engine.select_model_async("mrt3_base")
+  assert tiny_engine._pending_model is None
+
+  # Startup options must not leak into the model that is switched to.
+  checkpoint = tmp_path / "weights"
+  checkpoint.touch()
+  monkeypatch.setattr(download, "get_checkpoint_path", lambda name: checkpoint)
+  built = {}
+
+  class FakeSystem:
+    device = torch.device("cpu")
+
+    def __init__(self, size, bits, group_size, **_):
+      built[size] = (bits, group_size)
+
+    def prefill_silence(self, num_frames):
+      pass
+
+  monkeypatch.setattr(system, "MagentaRTTorchSystem", FakeSystem)
+  tiny_engine._switch_model("mrt2_small")
+  tiny_engine._switch_model("mrt2_base")
+  assert built == {"mrt2_small": (8, 64), "mrt2_base": (4, 64)}
+  tiny_engine._build_system("mrt2_small", None, "cpu", bits=0)
+  assert built["mrt2_small"] == (None, None)  # 0 means FP32
+  assert tiny_engine.model_name == "mrt2_base"
+
 def test_output_gain_glides_and_midi_gate_follows_notes(tiny_engine):
   engine = tiny_engine
   engine._playing = engine._primed = True

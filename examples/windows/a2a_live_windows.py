@@ -103,11 +103,9 @@ def run_live(
   out_ch = min(2, sd.query_devices(None, kind="output")["max_output_channels"])
   gain = 10.0 ** (input_gain_db / 20.0)
 
-  mc_tokens = (
-      system.musiccoca.encode_weighted_prompts([{"text": prompt, "weight": 1.0}])
-      if system.musiccoca.available
-      else list(DEFAULT_PIANO_MUSICCOCA_TOKENS)
-  )
+  mc_tokens = system.musiccoca.encode_weighted_prompts([{"text": prompt, "weight": 1.0}])
+  if mc_tokens is None:
+    mc_tokens = list(DEFAULT_PIANO_MUSICCOCA_TOKENS)
 
   inputs: queue.Queue[np.ndarray] = queue.Queue()
   outputs: queue.Queue[np.ndarray] = queue.Queue()

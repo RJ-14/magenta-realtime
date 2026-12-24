@@ -49,6 +49,8 @@ def main() -> None:
       if not encoder.available:
         raise RuntimeError("MusicCoCa is not installed; download a model first")
       tokens = encoder.encode_weighted_prompts(json.loads(line)["value"])
+      if tokens is None:
+        raise ValueError("the prompt is empty")  # the app keeps the previous style
       reply = "tokens " + " ".join(str(t) for t in tokens)
     except Exception as e:  # stay alive: the next prompt may be fine
       reply = "error " + " ".join(f"{type(e).__name__}: {e}".split())

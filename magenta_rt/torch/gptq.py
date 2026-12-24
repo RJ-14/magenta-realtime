@@ -381,7 +381,7 @@ def main() -> None:
   )
   parser.add_argument("model", choices=["mrt2_small", "mrt2_base"])
   parser.add_argument("--checkpoint", default=None, help="Default: the downloaded checkpoint.")
-  parser.add_argument("--group-size", type=int, default=None, help="Default: 64 for mrt2_base, 32 for mrt2_small, like the app.")
+  parser.add_argument("--group-size", type=int, default=None, help="Default: 64 for mrt2_base, 32 for mrt2_small.")
   parser.add_argument("--frames", type=int, default=512, help="Frames to generate for each of the 16 styles.")
   parser.add_argument("--device", default=None, help="cuda or cpu (default: auto).")
   args = parser.parse_args()
