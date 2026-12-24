@@ -88,6 +88,8 @@ Average of two alternating 200-frame runs per version, untrained weights, silent
 ## 2e. Format per Model (Claude, 2026-12-24)
 
 - **`mrt2_small` now runs in 8-bit.** The user heard it as "soundscapey" in 4-bit. Mean prompt match over 6 clips each (cloud CPU; 4-bit g=64, 8-bit, FP32): piano 0.70, 0.75, 0.75; funk 0.78, 0.85, 0.84. `quantize.model_format()` picks the format per model, also when switching models in the UI, which used to keep the first model's group size. The native export is now `mrt2_small_w8a32_q12.pt`.
+- **P4000 check:** 6 clips each, 4-bit to 8-bit: piano 0.62 to 0.71, funk 0.73 to 0.80 (FP32: 0.70 and 0.83). 8-bit takes 12.0 ms per frame (4-bit 9.9, FP32 16.2), about 15 ms on a hot card.
+- `a2a_live_windows.py --bench 100` with the real MRT3 weights: mean 29.3 ms, slowest 33.1 ms, silent input. Live MRT3 audio is still untested.
 - The server UI no longer lists MRT3, which it can't run: MRT3 needs live audio input and has its own script, `a2a_live_windows.py`. The native app does run MRT3.
 - Removing all prompts keeps the last style, like the Mac app. It used to switch to a built-in piano style.
 
