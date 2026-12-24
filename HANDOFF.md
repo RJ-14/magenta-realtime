@@ -82,6 +82,7 @@ Average of two alternating 200-frame runs per version, untrained weights, silent
 - **Result (cloud CPU, same 24 seeds):** mean prompt match with plain, calibrated and bfloat16 weights was 0.67, 0.77 and 0.77 for "piano arpeggios", and 0.79, 0.85 and 0.84 for "funk bass groove". Calibrated weights beat plain rounding in all 8 combinations.
 - **Settings:** `cfg_musiccoca` 4.4 with temperature 1.1 gave the best prompt match with all three kinds of weights (calibrated: 0.81 piano, 0.88 funk). The defaults are unchanged until the user has compared them by ear.
 - On the P4000, calibrating `mrt2_base` took 17.5 minutes, 31 GB of RAM and 4 GB of VRAM.
+- **P4000 check (6 seeds each):** plain to calibrated 0.71 to 0.81 for piano and 0.81 to 0.83 for funk (the funk gain is within noise); 0.82 and 0.86 with `cfg_musiccoca` 4.4 and temperature 1.1. Calibration does not change the speed: 25.4 ms mean on a cooler card (1690 MHz), about 31 ms once it throttles to 1202 MHz.
 - MRT3 is not supported yet: its calibration needs input audio.
 
 ## 3. Most Recent Fix & Immediate Next Steps
