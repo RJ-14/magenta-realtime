@@ -61,7 +61,7 @@ powershell -ExecutionPolicy Bypass -File examples\windows\install_windows.ps1
 .venv\Scripts\activate.bat
 
 REM MRT2 Small (230M):
-python examples\windows\bench_cuda.py --model mrt2_small --bits 4 --steps 100
+python examples\windows\bench_cuda.py --model mrt2_small --bits 8 --steps 100
 
 REM MRT2 Base (2.4B, W4A32 g=64, 8 RVQs):
 python examples\windows\bench_cuda.py --model mrt2_base --bits 4 --group-size 64 --active-codebooks 8 --steps 100
