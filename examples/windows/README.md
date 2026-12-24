@@ -24,7 +24,15 @@ Budget is **40.0 ms / frame** (25 Hz, `RTF < 1.0`):
 | `mrt2_base` (2.4B, W4A32 g=64, 8 RVQs) | Python CUDA Graph | **28.96 ms** | 28.74 ms | 30.44 ms | 1.80 GB | **REAL-TIME (0.72×)** |
 | `mrt2_base` (2.4B, W4A32 g=64, 8 RVQs) | **Phase B Native C++ (`MagentaRTWindows.exe`)** | **29.01 ms** | 28.27 ms | 31.22 ms | 1.80 GB | **REAL-TIME (0.73×)** |
 
-These numbers predate the fused kernels in `core/cuda` 0.2.0, which have not been timed yet.
+These numbers predate the fused kernels in `core/cuda` 0.2.0. With them:
+
+| Pipeline (Python CUDA Graph) | Mean before | Mean after | P95 after | Change |
+|---|---|---|---|---|
+| `mrt2_small` (W4A32) | 14.0 ms | **10.8 ms** | 11.2 to 14.5 ms | 23 % less |
+| `mrt2_base` (W4A32 g=64, 8 RVQs) | 33.7 ms | **29.1 ms** | 30.0 to 34.9 ms | about 14 % less |
+| `mrt3_base` audio-to-audio | 49.5 ms | **32.5 ms** | 34.3 to 39.7 ms | about 34 % less |
+
+Average of two alternating 200-frame runs per version, untrained weights, silent input. The card heated from 66 to 82 °C and lowered its clock (1708 to 1202-1544 MHz) during the later runs, so the `mrt2_base` and `mrt3_base` changes are approximate, and "before" is slower here than in the older table. One `mrt3_base` run after the change had a P99 of 42.6 ms, so a hot card can still miss single frames.
 
 ## Updating
 

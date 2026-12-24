@@ -48,7 +48,15 @@
 
 ## 2b. Performance & Robustness Pass (Claude, 2026-12-24)
 
-**Not yet timed on the P4000.** The benchmark table above predates this pass. Re-run the benchmarks before quoting new numbers.
+Before and after on the P4000 (2026-12-24):
+
+| Pipeline (Python CUDA Graph) | Mean before | Mean after | P95 after | Change |
+|---|---|---|---|---|
+| `mrt2_small` (W4A32) | 14.0 ms | **10.8 ms** | 11.2 to 14.5 ms | 23 % less |
+| `mrt2_base` (W4A32 g=64, 8 RVQs) | 33.7 ms | **29.1 ms** | 30.0 to 34.9 ms | about 14 % less |
+| `mrt3_base` audio-to-audio | 49.5 ms | **32.5 ms** | 34.3 to 39.7 ms | about 34 % less |
+
+Average of two alternating 200-frame runs per version, untrained weights, silent input. The card heated from 66 to 82 °C and lowered its clock (1708 to 1202-1544 MHz) during the later runs, so the `mrt2_base` and `mrt3_base` changes are approximate, and "before" is slower here than in the older table. One `mrt3_base` run after the change had a P99 of 42.6 ms, so a hot card can still miss single frames.
 
 - **Kernels (`core/cuda/`, extension version 0.2.0, needs a rebuild):** shorter inner loops in the W4/W8 GEMV, plus fused ops `quantized_linear_gelu`, `rmsnorm_add`, `attention_step` and `sample_topk` (`fused_ops.cu`). The four original ops keep their schemas, so existing `.pt` exports still load, but only a re-export uses the fused ops.
 - **Model (`magenta_rt/torch/`):** `MagentaRTTorchSampler.prepare_for_inference()` quantizes layer by layer (no full FP32 model on the 8 GB card), merges the QKV projections and picks the fused path. `cuda_ops.py` falls back to plain PyTorch when the extension is missing or old. 4-bit quantization now uses a least-squares fit.
@@ -56,7 +64,8 @@
 - **Native app:** text prompts work through `python -m magenta_rt.torch.prompt_server` (a helper process that needs the `.venv`); a failed model switch keeps the old model; one interleaved ring keeps left and right in step; stop drops queued audio; MIDI source selection and WASAPI device loss are handled.
 - **MRT3** style tokens now keep only the 6 coarsest MusicCoCa levels, like the MLX default. MRT2 still uses all 12 (commit 651a9a1), while the Mac app masks 6. Compare by ear.
 - **Tests without a GPU:** `tests/test_cuda_kernels.py` runs the real `.cu` sources on a CPU simulator against PyTorch, and `tests/test_windows_runner.py` runs the native runner under the address, undefined-behavior and thread sanitizers.
-- **Not checked yet:** any run on a GPU, an MSVC build, the WebView2 window, live audio.
+- **Checked on the PC:** whole models match on the GPU, and the native app builds and links with MSVC 19.44, CUDA 12.4 and WebView2.
+- **Not checked yet:** launching the native app, live audio, sound quality, a long run with real weights on a warm card, and native timings after this pass.
 
 ## 3. Most Recent Fix & Immediate Next Steps
 - **Root cause of earlier echoey / non-musical output:** `mrt2_base` has a 20-second (500-frame) receptive field and sounded echoey/slurred when started from a cold zero KV cache. Adding **100-frame silent prefill** (matching the Mac app's `prefill_silence` using `SILENT_SPECTROSTREAM_TOKENS` via `forced_output`) fixed the offline WAV quality ("pretty good now actually").
