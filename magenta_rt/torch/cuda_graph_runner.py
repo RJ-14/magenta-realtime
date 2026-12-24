@@ -88,6 +88,8 @@ class CUDAGraphFrameRunner:
         (batch_size, 1, num_q), device=self.device, dtype=torch.int32
     )
 
+    self._last_controls: tuple[float, int] | None = None
+
     # Optional post-prefill state snapshot (restored on reset_state())
     self._prefilled_df_state: DepthformerState | None = None
     self._prefilled_ss_state: SpectroStreamState | None = None
@@ -140,6 +142,9 @@ class CUDAGraphFrameRunner:
 
     # Reset again so the captured run doesn't pollute initial state.
     self.reset_state()
+    # cuDNN's benchmark mode tries algorithms with multi-GB workspaces on the first
+    # run; hand that memory back instead of keeping it cached on an 8 GB card.
+    torch.cuda.empty_cache()
     logger.info("CUDA Graph captured successfully.")
 
   @torch.inference_mode()
@@ -209,18 +214,26 @@ class CUDAGraphFrameRunner:
       temperature: float = 1.1,
       top_k: int = 50,
       gumbel_noise: torch.Tensor | None = None,
+      copy_outputs: bool = True,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     """Executes one 40 ms streaming frame.
 
     Returns:
-      ``(audio [B, 1920, 2] float32, tokens [B, 1, Q] int32)``
+      ``(audio [B, 1920, 2] float32, tokens [B, 1, Q] int32)``. Both are the
+      runner's static output buffers when ``copy_outputs`` is False; read them
+      before the next call.
     """
-    self._cond_buf.copy_(conditioning_tokens.to(device=self.device, dtype=torch.int32))
-    self._temp_buf.fill_(float(temperature))
-    self._topk_buf.fill_(int(top_k))
+    # Tensor.copy_ converts device and dtype itself; a separate .to() would add a
+    # staging tensor and an extra GPU copy.
+    self._cond_buf.copy_(conditioning_tokens)
+    controls = (float(temperature), int(top_k))
+    if controls != self._last_controls:
+      self._temp_buf.fill_(controls[0])
+      self._topk_buf.fill_(controls[1])
+      self._last_controls = controls
 
     if gumbel_noise is not None:
-      self._gumbel_buf.copy_(gumbel_noise.to(device=self.device, dtype=torch.float32))
+      self._gumbel_buf.copy_(gumbel_noise)
     else:
       # Generate Gumbel(0, 1) noise in-place on GPU without allocating new tensors.
       self._gumbel_buf.uniform_(1e-6, 1.0 - 1e-6)
@@ -231,6 +244,8 @@ class CUDAGraphFrameRunner:
     else:
       self._run_body()
 
+    if not copy_outputs:
+      return self._audio_out, self._tokens_out
     return self._audio_out.clone(), self._tokens_out.clone()
 
 
@@ -294,12 +309,14 @@ class CUDAGraphA2AFrameRunner(CUDAGraphFrameRunner):
       temperature: float = 1.0,
       top_k: int = 30,
       gumbel_noise: torch.Tensor | None = None,
+      copy_outputs: bool = True,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     """Executes one fused 40 ms MRT3 frame (Encode + Depthformer + Decode)."""
-    self._audio_in_buf.copy_(input_waveform.to(device=self.device, dtype=torch.float32))
+    self._audio_in_buf.copy_(input_waveform)
     return self.step(
         conditioning_tokens,
         temperature=temperature,
         top_k=top_k,
         gumbel_noise=gumbel_noise,
+        copy_outputs=copy_outputs,
     )

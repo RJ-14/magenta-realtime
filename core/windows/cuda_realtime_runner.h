@@ -19,28 +19,30 @@
 ///
 /// Loads a TorchScript `.pt` model exported by `export_libtorch.py`, captures
 /// its 1-frame step inside a C++ `at::cuda::CUDAGraph`, and streams 48 kHz
-/// stereo float32 audio into lock-free `magentart::core::RingBuffer`s for
-/// zero-jitter WASAPI playback.
+/// stereo float32 audio into a lock-free `StereoRing` for WASAPI playback.
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include <magentart/ring_buffer.h>
+#include "child_process.h"
 #include "midi_note_tracker.h"
+#include "prompt_encoder.h"
+#include "stereo_ring.h"
 
 namespace magentart {
 namespace windows {
 
 inline constexpr std::size_t kSampleRate = 48000;
 inline constexpr std::size_t kFrameSamples = 1920;  // 40 ms @ 48 kHz (25 Hz)
-inline constexpr std::size_t kRingCapacity = magentart::core::RingBuffer::kCapacity;
 inline constexpr std::size_t kMrt2CondChannels = 144;
 inline constexpr std::size_t kMrt3CondChannels = 24;
 
@@ -50,20 +52,34 @@ struct RunnerMetrics {
   float left_level = 0.0f;
   float right_level = 0.0f;
   std::size_t buffer_avail = 0;
-  std::size_t buffer_cap = kRingCapacity;
+  std::size_t buffer_cap = 0;
   uint64_t dropped_frames = 0;
 };
 
+/// File that `python -m magenta_rt.torch.download <model> --export` writes to exports/.
+/// MRT2 files without the "_q12" suffix come from an exporter with wrong attention
+/// sinks, so they are deliberately not picked up.
+inline std::string export_file_name(const std::string& model_name) {
+  if (model_name == "mrt3_base") return model_name + "_w4a32_q8.pt";
+  // mrt2_small is fast enough for 8-bit weights; 4-bit makes it ignore the prompt more.
+  return model_name + (model_name == "mrt2_small" ? "_w8a32_q12.pt" : "_w4a32_q12.pt");
+}
+
 class CudaRealtimeRunner {
  public:
-  CudaRealtimeRunner();
+  /// ``python_command`` runs the prompt encoder and the model downloader. By
+  /// default it is `.venv` Python if present, else `python` from PATH.
+  explicit CudaRealtimeRunner(std::vector<std::string> python_command = default_python_command());
   ~CudaRealtimeRunner();
+
+  static std::vector<std::string> default_python_command();
 
   CudaRealtimeRunner(const CudaRealtimeRunner&) = delete;
   CudaRealtimeRunner& operator=(const CudaRealtimeRunner&) = delete;
 
   /// Load an exported TorchScript (.pt) model (MRT2 or MRT3) onto CUDA and capture CUDA Graph.
-  /// If `model_pt_path` is empty, runs in dry-run test-tone mode.
+  /// If `model_pt_path` is empty, runs in dry-run test-tone mode. On failure the
+  /// previous model stays loaded. Must not be called while running.
   bool load_model(const std::string& model_pt_path, bool use_cuda_graph = true);
 
   /// True when the loaded `.pt` is an MRT3 audio-to-audio model (includes SpectroStreamEncoder).
@@ -88,24 +104,28 @@ class CudaRealtimeRunner {
 
   /// Thread-safe MIDI events (callable directly from WinMM callback or UI keyboard).
   void note_on(int pitch) {
-    if (pitch >= 0 && pitch < 128) active_notes_[pitch].store(true, std::memory_order_relaxed);
+    if (pitch < 0 || pitch >= 128) return;
+    active_notes_[pitch].store(true, std::memory_order_relaxed);
     midi_tracker_.noteOn(pitch);
   }
   void note_off(int pitch) {
-    if (pitch >= 0 && pitch < 128) active_notes_[pitch].store(false, std::memory_order_relaxed);
+    if (pitch < 0 || pitch >= 128) return;
+    active_notes_[pitch].store(false, std::memory_order_relaxed);
     midi_tracker_.noteOff(pitch);
   }
 
-  /// Lock-free audio-thread read (called from WASAPI render loop).
+  /// Lock-free audio-thread read (called from WASAPI render loop). Applies volume,
+  /// mute and the MIDI gate with click-free gain changes.
   void read_audio_interleaved(float* out_interleaved, std::size_t num_frames);
 
   /// Lock-free audio-thread write for MRT3 live input (called from WASAPI capture loop).
   void write_input_audio_interleaved(const float* in_interleaved, std::size_t num_frames);
 
-  /// Triggers background download + TorchScript export via `.venv` python, then auto-loads it.
+  /// Downloads + exports a model with Python in the background, then selects it.
   void download_model_async(const std::string& model_name);
 
   /// Hot-swaps the active TorchScript model from `exports/` in the background.
+  /// Ignored while another download or switch is running.
   void select_model_async(const std::string& model_name);
 
   /// Run a synchronous C++ benchmark of `steps` frames (for CLI verification).
@@ -113,25 +133,57 @@ class CudaRealtimeRunner {
 
   RunnerMetrics get_metrics() const;
 
-  /// JSON protocol matching the official macOS MRT2 React UI (`window.updateState`).
-  std::string get_ui_state_json() const;
+  /// JSON protocol matching the official macOS MRT2 React UI. Returns the scripts
+  /// (`window.updateState(...)` / `window.handleNativeEvent(...)`) to run in the
+  /// page now: full state after `uiReady`, otherwise only live telemetry, so that
+  /// values the user is editing are never overwritten.
+  std::string take_ui_script();
   void handle_ui_message_json(const std::string& json_msg);
+
+  /// Lists MIDI inputs for the UI. ``open(endpoint)`` runs on `selectMidiSource`
+  /// and returns whether that input is now connected.
+  void set_midi_sources(std::vector<std::string> names, int connected,
+                        std::function<bool(int)> open);
+
+  /// Tokens currently steering generation (after prompt encoding).
+  std::array<int, 12> musiccoca_tokens() const;
 
  private:
   void inference_loop();
   void build_conditioning(int32_t* out_144, bool& any_note, int& active_pitch);
   void build_mrt3_conditioning(int32_t* out_24);
+  std::size_t target_fill() const;
+  std::size_t prime_level() const;
+  std::string telemetry_json();
+  std::string full_state_json();
+  std::vector<std::string> local_models();
+  std::string model_name() const;
+  void set_model_name(const std::string& name);
+  void set_download_progress(const char* status, double percent, const std::string& text,
+                             const std::string& model);
+  bool start_job(std::function<void()> job);
+  void switch_model(const std::string& name);
+  void queue_ui_event(const std::string& name, const std::string& json_value);
 
   struct Impl;
   std::unique_ptr<Impl> impl_;
 
-  magentart::core::RingBuffer ring_l_;
-  magentart::core::RingBuffer ring_r_;
-  magentart::core::RingBuffer in_ring_l_;
-  magentart::core::RingBuffer in_ring_r_;
+  StereoRing out_ring_;
+  StereoRing in_ring_;
   magentart::core::MidiNoteTracker midi_tracker_;
 
+  const std::vector<std::string> python_command_;
+  mutable std::mutex ui_mutex_;  // guards the UI-facing state below
   std::string model_name_ = "dry-run";
+  std::string download_progress_json_ = "null";
+  std::vector<std::string> ui_events_;
+  bool full_state_requested_ = false;
+  std::vector<std::string> midi_names_;
+  int midi_connected_ = -1;
+  std::function<bool(int)> open_midi_;
+  std::vector<std::string> local_models_;
+  std::chrono::steady_clock::time_point local_models_time_{};
+
   std::atomic<bool> is_a2a_{false};
   std::atomic<int> role_index_{0};  // 0 = bass
   mutable std::mutex mc_mutex_;
@@ -141,6 +193,8 @@ class CudaRealtimeRunner {
   std::atomic<bool> running_{false};
   std::atomic<bool> playing_{false};
   std::atomic<bool> reset_requested_{false};
+  std::atomic<uint32_t> flush_epoch_{0};  // bumped whenever buffered audio is dropped
+  std::atomic<bool> primed_{false};
 
   // Atomic MRT2/MRT3 parameters (matching official MRT2 defaults)
   std::atomic<float> temperature_{1.3f};
@@ -156,6 +210,9 @@ class CudaRealtimeRunner {
   std::atomic<bool> midi_gate_{false};
   std::atomic<bool> onset_mode_{true};
   std::atomic<int> unmask_width_{0};
+  std::atomic<bool> bypass_{false};
+  std::atomic<int> buffer_size_idx_{1};
+  float output_gain_ = 0.0f;  // audio thread only
 
   // Telemetry atomics
   std::atomic<float> frame_ms_{0.0f};
@@ -165,6 +222,15 @@ class CudaRealtimeRunner {
   std::array<std::atomic<bool>, 128> active_notes_{};
 
   std::thread inference_thread_;
+
+  // Model downloads and switches, one at a time.
+  std::mutex job_mutex_;
+  bool job_running_ = false;
+  bool shutting_down_ = false;
+  std::thread job_thread_;
+  ChildProcess download_process_;
+
+  PromptEncoder prompt_encoder_;  // last: its callback uses the members above
 };
 
 }  // namespace windows

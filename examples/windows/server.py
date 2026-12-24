@@ -29,9 +29,11 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
+import subprocess
 import sys
-from typing import Any
+from typing import Any, Callable
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -54,6 +56,7 @@ _WS_BRIDGE_SHIM = """
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = proto + '//' + location.host + '/ws';
   let ws = null;
+  let connectedBefore = false;
   const queue = [];
 
   function connect() {
@@ -62,7 +65,9 @@ _WS_BRIDGE_SHIM = """
       while (queue.length > 0) {
         ws.send(JSON.stringify(queue.shift()));
       }
-      ws.send(JSON.stringify({type: 'uiReady'}));
+      // The page announces itself on load; after a reconnect ask for a full resync.
+      if (connectedBefore) ws.send(JSON.stringify({type: 'uiReady'}));
+      connectedBefore = true;
     };
     ws.onmessage = (ev) => {
       try {
@@ -112,14 +117,14 @@ _FALLBACK_HTML = """<!doctype html>
   .metric { background: #11141c; padding: 12px; border-radius: 8px; text-align: center; }
   .metric .val { font-size: 20px; font-weight: 700; color: #6ee7b7; }
   .metric .lbl { font-size: 12px; color: #94a3b8; }
-  label { width: 150px; font-size: 14px; color: #cbd5e1; }
+  label { width: 180px; font-size: 14px; color: #cbd5e1; }
   input[type=range] { flex: 1; }
 </style>
 </head>
 <body>
 <div class="card">
   <h1>Magenta RealTime — Windows CUDA Host (Phase A+)</h1>
-  <p style="color:#94a3b8;font-size:13px;">Tip: Run <code>npm --prefix examples/mrt2/ui run build</code> to load the full macOS MRT2 React UI automatically.</p>
+  <p style="color:#94a3b8;font-size:13px;">This is the simple page. For the full interface, build it as described in <code>examples/windows/README.md</code>, or start the server with <code>--ui-dir</code> and a folder that already has it.</p>
   <div class="row">
     <button id="playBtn">Play</button>
     <button id="resetBtn" style="background:#334155;">Reset State</button>
@@ -129,9 +134,9 @@ _FALLBACK_HTML = """<!doctype html>
     <input id="promptInput" type="text" value="warm analog synth pads" />
     <button id="applyPromptBtn">Apply Prompt</button>
   </div>
-  <div class="row"><label>Temperature (<span id="tempVal">1.1</span>)</label><input id="tempSlider" type="range" min="0.2" max="2.0" step="0.05" value="1.1" /></div>
-  <div class="row"><label>Top-K (<span id="topkVal">50</span>)</label><input id="topkSlider" type="range" min="1" max="200" step="1" value="50" /></div>
-  <div class="row"><label>Style CFG (<span id="cfgVal">1.6</span>)</label><input id="cfgSlider" type="range" min="0.0" max="5.0" step="0.2" value="1.6" /></div>
+  <div class="row"><label for="cfgSlider">Prompt strength (<span id="cfgVal">3</span>)</label><input id="cfgSlider" type="range" min="0.0" max="5.0" step="0.1" value="3" /></div>
+  <div class="row"><label for="tempSlider">Temperature (<span id="tempVal">1.3</span>)</label><input id="tempSlider" type="range" min="0.2" max="2.0" step="0.05" value="1.3" /></div>
+  <div class="row"><label for="topkSlider">Top-K (<span id="topkVal">40</span>)</label><input id="topkSlider" type="range" min="1" max="200" step="1" value="40" /></div>
   <div class="metrics">
     <div class="metric"><div class="val" id="mFrameMs">0.0 ms</div><div class="lbl">Frame Time (&lt;40 ms)</div></div>
     <div class="metric"><div class="val" id="mRtf">0.00x</div><div class="lbl">RTF (&lt;1.0 = RT)</div></div>
@@ -161,7 +166,18 @@ _FALLBACK_HTML = """<!doctype html>
     document.getElementById('cfgVal').textContent = e.target.value;
     post({type: 'param', index: 3, value: parseFloat(e.target.value)});
   };
+  const setSlider = (id, value) => {
+    if (value === undefined) return;
+    document.getElementById(id + 'Slider').value = value;
+    document.getElementById(id + 'Val').textContent = value;
+  };
   window.updateState = (s) => {
+    if (s.params) {
+      setSlider('temp', s.params.temperature);
+      setSlider('topk', s.params.topk);
+      setSlider('cfg', s.params.cfgmusiccoca);
+    }
+    if (s.isPlaying === undefined) s.isPlaying = playing;
     playing = !!s.isPlaying;
     const btn = document.getElementById('playBtn');
     btn.textContent = playing ? 'Stop' : 'Play';
@@ -175,58 +191,72 @@ _FALLBACK_HTML = """<!doctype html>
       document.getElementById('mDrop').textContent = String(s.metrics.droppedFrames ?? 0);
     }
   };
+  post({type: 'uiReady'});
 </script>
 </body>
 </html>
 """
 
 
-def _handle_ui_message(engine: TorchRealtimeEngine, msg: dict[str, Any]) -> dict[str, Any] | None:
-  """Dispatches a single ``MRT2Message`` from the React UI to ``TorchRealtimeEngine``."""
+def _open_folder(path: Path) -> None:
+  path.mkdir(parents=True, exist_ok=True)
+  if sys.platform == "win32":
+    os.startfile(str(path))
+  else:
+    subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+
+
+def _handle_ui_message(
+    engine: TorchRealtimeEngine,
+    msg: dict[str, Any],
+    send_event: Callable[[str, Any], None],
+) -> dict[str, Any] | None:
+  """Dispatches one ``MRT2Message`` from the React UI.
+
+  Returns state the UI asked for, or ``None``. ``send_event`` may be called later
+  from another thread.
+  """
   mtype = msg.get("type")
+  if mtype == "uiReady":
+    return engine.get_ui_state()
   if mtype == "togglePlay":
     val = msg.get("value")
-    if val is None:
-      engine.set_playing(not engine._playing)
-    else:
-      engine.set_playing(bool(val))
+    engine.set_playing(not engine.is_playing if val is None else bool(val))
   elif mtype == "param":
     engine.set_param(int(msg["index"]), float(msg["value"]))
   elif mtype == "textPrompts":
-    engine.set_text_prompts(msg.get("value", []))
-    if "seq" in msg:
-      return {"kind": "event", "payload": {"name": "promptsApplied", "value": msg["seq"]}}
+    seq = msg.get("seq")
+    on_applied = None if seq is None else (lambda: send_event("promptsApplied", seq))
+    engine.set_text_prompts(msg.get("value") or [], on_applied)
   elif mtype == "kbdNote":
     engine.note_event(int(msg["note"]), bool(msg["on"]))
-  elif mtype == "resetModel":
+  elif mtype in ("resetModel", "silentPrefill"):
+    engine.reset_model()  # restores the silence-prefilled state
+  elif mtype == "resetToFactory":
+    engine.reset_params()
     engine.reset_model()
-  elif mtype == "downloadModel":
-    name = msg.get("name") or msg.get("value")
-    if name:
-      engine.download_model_async(str(name))
-  elif mtype == "initResources":
-    name = msg.get("modelName") or msg.get("name") or "mrt2_small"
-    engine.download_model_async(str(name))
-  elif mtype == "selectDownloadFolder":
-    import os
-    import subprocess
-    from magenta_rt.torch.download import get_download_root
-    root = get_download_root()
-    root.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "win32":
-      os.startfile(str(root))
-    elif sys.platform == "darwin":
-      subprocess.Popen(["open", str(root)])
-    else:
-      subprocess.Popen(["xdg-open", str(root)])
+    return engine.get_ui_state()
+  elif mtype in ("downloadModel", "initResources"):
+    name = msg.get("name") or msg.get("modelName") or msg.get("value")
+    engine.download_model_async(str(name or "mrt2_small"))
   elif mtype == "selectModel":
     name = msg.get("name") or msg.get("value")
     if name:
       engine.select_model_async(str(name))
-  elif mtype == "uiReady":
-    pass
+  elif mtype in ("listLocalModels", "listRemoteModels"):
+    state = engine.get_ui_state()
+    return {k: state[k] for k in ("localModels", "remoteModels")}
+  elif mtype == "selectMidiSource":
+    engine.midi_input.open(int(msg["endpoint"]))
+    return {"midiSources": engine.midi_input.sources()}
+  elif mtype == "selectDownloadFolder":
+    from magenta_rt.torch.download import get_download_root
+
+    _open_folder(get_download_root())
   elif mtype == "log":
     logger.info("[UI] %s", msg.get("value", ""))
+  else:
+    logger.debug("Ignoring unsupported UI message %r", mtype)
   return None
 
 
@@ -243,6 +273,8 @@ def create_app(
 
   index_html_path = ui_dist_dir / "index.html"
   has_built_ui = index_html_path.exists()
+  if not has_built_ui:
+    logger.warning("No built UI in %s; showing the simple page instead", ui_dist_dir)
 
   @app.get("/", response_class=HTMLResponse)
   async def serve_index() -> HTMLResponse:
@@ -262,30 +294,47 @@ def create_app(
   @app.websocket("/ws")
   async def ws_endpoint(ws: WebSocket) -> None:
     await ws.accept()
-    stop_push = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    # One sender task, so messages from different sources never interleave.
+    outbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    def send_event(name: str, value: Any) -> None:
+      event = {"kind": "event", "payload": {"name": name, "value": value}}
+      loop.call_soon_threadsafe(outbox.put_nowait, event)
+
+    async def sender() -> None:
+      while True:
+        await ws.send_json(await outbox.get())
 
     async def push_telemetry() -> None:
-      while not stop_push.is_set():
-        try:
-          await ws.send_json({"kind": "state", "payload": engine.get_ui_state()})
-        except Exception:
-          break
+      # Only changes are sent. Resending everything would overwrite what the user
+      # is typing or dragging, because the UI treats each update as authoritative.
+      last: dict[str, Any] = {}
+      while True:
+        now = engine.get_ui_telemetry()
+        changed = {k: v for k, v in now.items() if k not in last or last[k] != v}
+        if changed and outbox.qsize() < 8:  # don't pile up behind a slow client
+          outbox.put_nowait({"kind": "state", "payload": changed})
+          last = now
         await asyncio.sleep(0.05)  # 20 Hz UI telemetry
 
-    push_task = asyncio.create_task(push_telemetry())
+    tasks = [asyncio.create_task(sender()), asyncio.create_task(push_telemetry())]
     try:
       while True:
         raw = await ws.receive_text()
-        msg = json.loads(raw)
-        evt = _handle_ui_message(engine, msg)
-        if evt is not None:
-          await ws.send_json(evt)
-        await ws.send_json({"kind": "state", "payload": engine.get_ui_state()})
+        try:
+          reply = _handle_ui_message(engine, json.loads(raw), send_event)
+        except (KeyError, TypeError, ValueError) as e:
+          logger.warning("Ignoring malformed UI message %.200s: %s", raw, e)
+          continue
+        if reply is not None:
+          outbox.put_nowait({"kind": "state", "payload": reply})
     except WebSocketDisconnect:
       pass
     finally:
-      stop_push.set()
-      push_task.cancel()
+      for task in tasks:
+        task.cancel()
+      await asyncio.gather(*tasks, return_exceptions=True)
 
   if has_built_ui:
     assets_dir = ui_dist_dir / "assets"
@@ -300,21 +349,27 @@ def main() -> None:
   parser.add_argument(
       "--model",
       default="mrt2_small",
-      choices=["mrt2_small", "mrt2_base", "mrt2_tiny"],
-      help="Model variant to run (default: mrt2_small).",
+      choices=["mrt2_small", "mrt2_base", "mrt2_tiny", "mrt3_base"],
+      help="MRT2 model to run (default: mrt2_small).",
   )
   parser.add_argument("--checkpoint", type=str, default=None, help="Path to .safetensors checkpoint.")
   parser.add_argument("--resources", type=str, default=None, help="Path to resources/ dir containing musiccoca/.")
   parser.add_argument("--auto-download", action="store_true", help="Automatically download model + MusicCoCa from Hugging Face if missing.")
   parser.add_argument("--device", type=str, default=None, help="cuda or cpu (default: auto).")
-  parser.add_argument("--bits", type=int, default=4, choices=[0, 4, 8], help="Weight quantization bits (0=FP32, 4=W4A32, 8=W8A32).")
-  parser.add_argument("--group-size", type=int, default=None, help="Quantization group size (default: 32 for 4-bit, 64 for 8-bit).")
-  parser.add_argument("--active-codebooks", type=int, default=None, help="Active RVQ codebooks (default: 8 for mrt2_base, 12 for mrt2_small).")
+  parser.add_argument("--bits", type=int, default=None, choices=[0, 4, 8], help="Weight quantization bits (default: best for the model; 0=FP32).")
+  parser.add_argument("--group-size", type=int, default=None, help="Quantization group size (default: best for the model).")
+  parser.add_argument("--active-codebooks", type=int, default=None, help="Active RVQ codebooks (default: all 12; fewer is faster but follows prompts less well).")
   parser.add_argument("--no-cuda-graph", action="store_true", help="Disable CUDA Graph capture.")
   parser.add_argument("--no-audio", action="store_true", help="Disable local audio playback.")
+  parser.add_argument("--ui-dir", type=Path, default=None, help="Folder with a built React UI (default: examples/mrt2/ui/dist).")
   parser.add_argument("--host", default="127.0.0.1")
   parser.add_argument("--port", type=int, default=8765)
   args = parser.parse_args()
+  if args.model == "mrt3_base":
+    parser.error(
+        "MRT3 plays along with live audio, so it has its own script: "
+        "python examples/windows/a2a_live_windows.py --auto-download"
+    )
 
   logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -341,7 +396,7 @@ def main() -> None:
       checkpoint_path=ckpt,
       resources_dir=res_dir,
       device=args.device,
-      bits=None if args.bits == 0 else args.bits,
+      bits=args.bits,
       group_size=args.group_size,
       use_cuda_graph=not args.no_cuda_graph,
       enable_audio=not args.no_audio,
@@ -349,7 +404,7 @@ def main() -> None:
   )
   engine.start()
 
-  app = create_app(engine)
+  app = create_app(engine, ui_dist_dir=args.ui_dir)
   logger.info("Open http://%s:%d in your browser (or WebView2).", args.host, args.port)
   try:
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

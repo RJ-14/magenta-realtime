@@ -34,7 +34,7 @@ pip install numpy scipy safetensors einops soundfile sounddevice python-rtmidi f
 
 Write-Host "=== 4. Compiling Pascal W4A32/W8A32 CUDA GEMV kernel (core/cuda) ===" -ForegroundColor Cyan
 $env:TORCH_CUDA_ARCH_LIST = "6.1+PTX"
-pip install --no-build-isolation ./core/cuda
+pip install --no-build-isolation --force-reinstall --no-deps ./core/cuda
 
 Write-Host "=== 5. Building the official MRT2 React UI (optional, requires Node.js) ===" -ForegroundColor Cyan
 if (Get-Command npm -ErrorAction SilentlyContinue) {

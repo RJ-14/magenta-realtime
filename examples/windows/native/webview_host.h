@@ -164,8 +164,7 @@ class WebView2Host {
 
   void push_state() {
     if (!webview_) return;
-    const std::string js =
-        "if(window.updateState){window.updateState(" + runner_.get_ui_state_json() + ");}";
+    const std::string js = runner_.take_ui_script();
     int wlen = MultiByteToWideChar(CP_UTF8, 0, js.c_str(), -1, nullptr, 0);
     std::wstring wjs(wlen > 0 ? wlen - 1 : 0, L'\0');
     if (wlen > 1) {

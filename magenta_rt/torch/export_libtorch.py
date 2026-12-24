@@ -24,13 +24,13 @@ Usage on Windows (after installing core/cuda):
         --model mrt2_small ^
         --checkpoint downloads/checkpoints/mrt2_small.safetensors ^
         --bits 4 ^
-        --output exports/mrt2_small_w4a32.pt
+        --output exports/mrt2_small_w4a32_q12.pt
 
     python magenta_rt/torch/export_libtorch.py ^
         --model mrt2_base ^
         --checkpoint downloads/checkpoints/mrt2_base.safetensors ^
-        --bits 4 --group-size 64 --active-codebooks 8 ^
-        --output exports/mrt2_base_w4a32_q8.pt
+        --bits 4 --group-size 64 --active-codebooks 12 ^
+        --output exports/mrt2_base_w4a32_q12.pt
 """
 
 from __future__ import annotations
@@ -51,7 +51,6 @@ from magenta_rt.torch.depthformer import (
     convert_from_unique_codes,
 )
 from magenta_rt.torch.load_weights import load_checkpoint_weights
-from magenta_rt.torch.quantize import quantize_model
 from magenta_rt.torch.spectrostream import SpectroStreamState
 from magenta_rt.torch.system import MagentaRTTorchSampler
 from magenta_rt.torch.transformer import KVCache
@@ -330,9 +329,9 @@ def export_torchscript(
   if checkpoint_path is not None:
     load_checkpoint_weights(sampler.depthformer, sampler.spectrostream, checkpoint_path)
 
-  sampler.to(device)
-  if bits is not None:
-    quantize_model(sampler.depthformer, bits=bits, group_size=group_size)
+  sampler.prepare_for_inference(
+      device, bits=bits, group_size=group_size, checkpoint=checkpoint_path
+  )
 
   num_in_ch = sampler.config.input_num_channels
   num_q = sampler.config.num_codebooks
