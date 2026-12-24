@@ -329,7 +329,9 @@ def export_torchscript(
   if checkpoint_path is not None:
     load_checkpoint_weights(sampler.depthformer, sampler.spectrostream, checkpoint_path)
 
-  sampler.prepare_for_inference(device, bits=bits, group_size=group_size)
+  sampler.prepare_for_inference(
+      device, bits=bits, group_size=group_size, checkpoint=checkpoint_path
+  )
 
   num_in_ch = sampler.config.input_num_channels
   num_q = sampler.config.num_codebooks

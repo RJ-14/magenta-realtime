@@ -75,6 +75,12 @@ Average of two alternating 200-frame runs per version, untrained weights, silent
 - MusicCoCa similarity between prompt and audio (`mrt2_base`, bfloat16 weights, two 20 s clips each): "piano arpeggios" 0.39 to 0.77, "funk bass groove" 0.33 to 0.83.
 - **Re-export every MRT2 `.pt` file.** The bug is baked into old exports, so new ones have a new name (`mrt2_base_w4a32_q12.pt`) and the old ones are not picked up automatically. `core/cuda` does not need a rebuild for this fix.
 
+## 2d. Calibrated 4-bit Weights (Claude, 2026-12-24)
+
+- **Why:** the user heard the fixed `mrt2_base` as "a bit muddy and wandering". The live engine had 0 dropouts in 3 minutes on the P4000 (mean 31.8 ms, slowest 38.4 ms), so stutter is not the cause. Plain W4A32 (g=64) lowers the MusicCoCa prompt match against bfloat16 weights in all 8 combinations of 2 prompts and 4 slider presets (3 clips each): 0.77 to 0.67 on average for piano, 0.84 to 0.79 for funk. Group size 32 costs about 3 ms more and did not clearly help.
+- **What:** `python -m magenta_rt.torch.gptq mrt2_base` ports GPTQ to PyTorch. It records layer inputs while the plain 4-bit model plays 16 fixed styles, then fits each layer and saves `checkpoints/calibrated/mrt2_base_w4_g64.safetensors`. `prepare_for_inference(checkpoint=...)` loads it when bits, group size and checkpoint size match. The packed format and the kernels are unchanged, so speed is too.
+- MRT3 is not supported yet: its calibration needs input audio.
+
 ## 3. Most Recent Fix & Immediate Next Steps
 - **Root cause of earlier echoey / non-musical output:** `mrt2_base` has a 20-second (500-frame) receptive field and sounded echoey/slurred when started from a cold zero KV cache. Adding **100-frame silent prefill** (matching the Mac app's `prefill_silence` using `SILENT_SPECTROSTREAM_TOKENS` via `forced_output`) fixed the offline WAV quality ("pretty good now actually").
 - **Commit `88817e8` (just pushed, NOT YET live-tested by user):** Wired 100-frame silent prefill into `CUDAGraphFrameRunner`, `TorchRealtimeEngine` (startup + `select_model_async`), `export_libtorch.py` (baked into `.pt` `state_*` buffers), and `CudaRealtimeRunner` (snapshots initial buffers on load so `reset_buffers()` restores prefilled state).

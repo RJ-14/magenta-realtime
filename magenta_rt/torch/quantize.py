@@ -30,7 +30,8 @@ dequantize + matmul implementation for testing and parity checks.
 from __future__ import annotations
 
 import logging
-from typing import Iterable, Sequence
+from pathlib import Path
+from typing import Iterable, Mapping, Sequence
 
 import torch
 import torch.nn as nn
@@ -41,7 +42,11 @@ from .cuda_ops import has_cuda_extension
 
 logger = logging.getLogger(__name__)
 
-def _fit_affine_groups(
+# Logit and style-conditioning fidelity matter most, and these layers are small.
+_KEEP_FP32_AT_4_BIT = frozenset({"to_logits", "mulan_adapter"})
+
+
+def fit_affine_groups(
     w_g: torch.Tensor, qmax: float, refine: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Chooses per-group ``(scale, zero)`` for ``w ~= scale * q + zero``.
@@ -83,6 +88,16 @@ def _fit_affine_groups(
       best_scale = torch.where(better, scale, best_scale)
       best_zero = torch.where(better, zero, best_zero)
   return best_scale, best_zero
+
+
+def pack_quantized(q: torch.Tensor, bits: int) -> torch.Tensor:
+  """Packs codes ``[N, K]`` LSB-first into int32 words (same bits as uint32)."""
+  elems_per_word = 32 // bits
+  q = q.to(torch.int32).reshape(q.shape[0], -1, elems_per_word)
+  packed = torch.zeros(q.shape[:2], dtype=torch.int32, device=q.device)
+  for i in range(elems_per_word):
+    packed |= q[:, :, i] << (i * bits)
+  return packed
 
 
 def pack_affine_weights(
@@ -128,17 +143,10 @@ def pack_affine_weights(
   w_g = w.reshape(N, num_groups, group_size)
 
   qmax = float((1 << bits) - 1)
-  scales, zeros = _fit_affine_groups(w_g, qmax, refine)
+  scales, zeros = fit_affine_groups(w_g, qmax, refine)
   q = torch.clamp(torch.round((w_g - zeros) / scales), 0.0, qmax).to(torch.int32)
   scales, zeros = scales.squeeze(-1), zeros.squeeze(-1)
-  q = q.reshape(N, K // elems_per_word, elems_per_word)
-
-  # Pack LSB-first into int32 (bit-identical to uint32 bit pattern).
-  packed = torch.zeros((N, K // elems_per_word), dtype=torch.int32, device=w.device)
-  for i in range(elems_per_word):
-    packed = packed | (q[:, :, i] << (i * bits))
-
-  return packed.contiguous(), scales.contiguous(), zeros.contiguous()
+  return pack_quantized(q.reshape(N, K), bits), scales.contiguous(), zeros.contiguous()
 
 
 def unpack_affine_weights(
@@ -204,8 +212,10 @@ class QuantizedLinear(nn.Module):
       linear: nn.Linear,
       bits: int = 4,
       group_size: int = 64,
+      packed: tuple[torch.Tensor, ...] | None = None,
   ) -> "QuantizedLinear":
-    qweight, scales, zeros = pack_affine_weights(
+    """``packed`` replaces the default rounding with ``(qweight, scales, zeros)``."""
+    qweight, scales, zeros = packed or pack_affine_weights(
         linear.weight, bits=bits, group_size=group_size, refine=(bits == 4)
     )
     mod = cls(
@@ -307,12 +317,55 @@ def concat_linears(
   return merged
 
 
+def default_group_size(bits: int) -> int:
+  return 32 if bits == 4 else 64
+
+
+def calibrated_path(checkpoint: str | Path, bits: int, group_size: int) -> Path:
+  """Where ``magenta_rt.torch.gptq`` stores the calibrated weights of a checkpoint.
+
+  A folder of its own, because every file next to the checkpoint is listed as a model.
+  """
+  checkpoint = Path(checkpoint)
+  name = f"{checkpoint.stem}_w{bits}_g{group_size}.safetensors"
+  return checkpoint.parent / "calibrated" / name
+
+
+def load_calibrated(
+    checkpoint: str | Path, bits: int, group_size: int
+) -> dict[str, torch.Tensor] | None:
+  """Loads calibrated weights, or returns ``None`` if there are none that fit."""
+  path = calibrated_path(checkpoint, bits, group_size)
+  if not path.exists():
+    if bits == 4:
+      logger.info(
+          "Using plain 4-bit rounding. For better sound at the same speed, run "
+          "`python -m magenta_rt.torch.gptq` once for this model."
+      )
+    return None
+  from safetensors import safe_open
+
+  with safe_open(str(path), framework="pt") as f:
+    if (f.metadata() or {}).get("checkpoint_bytes") != str(Path(checkpoint).stat().st_size):
+      logger.warning("Ignoring %s: it was made from a different checkpoint", path)
+      return None
+    tuned = {key: f.get_tensor(key) for key in f.keys()}
+  logger.info("Using calibrated %d-bit weights from %s", bits, path)
+  return tuned
+
+
+def is_skipped(name: str, bits: int) -> bool:
+  """Whether ``quantize_model`` keeps the layer called ``name`` in FP32 by default."""
+  return bits == 4 and not _KEEP_FP32_AT_4_BIT.isdisjoint(name.split("."))
+
+
 def quantize_model(
     module: nn.Module,
     bits: int = 4,
     group_size: int | None = None,
     skip_names: Iterable[str] | None = None,
     device: torch.device | str | None = None,
+    tuned: Mapping[str, torch.Tensor] | None = None,
 ) -> int:
   """Replaces eligible ``nn.Linear`` submodules in-place with ``QuantizedLinear``.
 
@@ -325,13 +378,16 @@ def quantize_model(
   9.8 GB in FP32, more than an 8 GB card holds. Everything that is not quantized
   is moved afterwards.
 
+  ``tuned`` holds calibrated weights from ``gptq.calibrate`` with the same ``bits``
+  and ``group_size``; layers it doesn't contain are rounded normally.
+
   Returns:
     Number of replaced ``nn.Linear`` layers.
   """
   if group_size is None:
-    group_size = 32 if bits == 4 else 64
+    group_size = default_group_size(bits)
   if skip_names is None:
-    skip_set = {"to_logits", "mulan_adapter"} if bits == 4 else set()
+    skip_set = set(_KEEP_FP32_AT_4_BIT) if bits == 4 else set()
   else:
     skip_set = set(skip_names)
   replaced = 0
@@ -346,10 +402,15 @@ def quantize_model(
         if child.in_features % group_size == 0:
           if device is not None:
             child.to(device)
+          packed = None
+          if tuned is not None and f"{full_name}.qweight" in tuned:
+            packed = tuple(tuned[f"{full_name}.{k}"] for k in ("qweight", "scales", "zeros"))
           setattr(
               parent,
               name,
-              QuantizedLinear.from_linear(child, bits=bits, group_size=group_size),
+              QuantizedLinear.from_linear(
+                  child, bits=bits, group_size=group_size, packed=packed
+              ),
           )
           replaced += 1
       else:

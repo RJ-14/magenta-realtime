@@ -77,7 +77,9 @@ def run_benchmark(
     load_checkpoint_weights(sampler.depthformer, sampler.spectrostream, checkpoint)
   if device.type == "cuda":
     torch.cuda.reset_peak_memory_stats(device)
-  sampler.prepare_for_inference(device, bits=bits, group_size=group_size)
+  sampler.prepare_for_inference(
+      device, bits=bits, group_size=group_size, checkpoint=checkpoint
+  )
 
   if device.type == "cuda":
     vram_mb = torch.cuda.memory_allocated(device) / (1024 * 1024)

@@ -299,6 +299,60 @@ def test_refined_4bit_quantization_is_never_worse():
   assert refined.sum() < 0.95 * plain.sum()
 
 
+@torch.no_grad()
+def test_gptq_lowers_output_error_on_unseen_inputs():
+  from magenta_rt.torch.gptq import gptq_quantize
+
+  torch.manual_seed(0)
+  weight = torch.randn(32, 256) * 0.02
+  mix = torch.randn(40, 256)  # correlated inputs, like real activations
+  inputs = torch.randn(3000, 40) @ mix + 0.3 * torch.randn(3000, 256)
+
+  def output_error(packed):
+    diff = unpack_affine_weights(*packed, bits=4, group_size=64) - weight
+    return (inputs[2000:] @ diff.T).norm()
+
+  plain = output_error(pack_affine_weights(weight, bits=4, group_size=64, refine=True))
+  tuned = output_error(gptq_quantize(weight, inputs[:2000], bits=4, group_size=64))
+  assert tuned < 0.6 * plain
+  # A layer that never got a useful input must still give finite weights.
+  assert all(t.isfinite().all() for t in gptq_quantize(weight, torch.zeros(4, 256))[1:])
+
+
+def test_calibrated_weights_are_saved_and_used(tmp_path, monkeypatch):
+  from magenta_rt.torch import gptq, load_weights
+  from magenta_rt.torch.quantize import calibrated_path
+
+  torch.manual_seed(0)
+  source = MagentaRTTorchSampler("mrt2_tiny").eval()
+  monkeypatch.setattr(
+      load_weights,
+      "load_checkpoint_weights",
+      lambda df, ss, path: df.load_state_dict(source.depthformer.state_dict()),
+  )
+  checkpoint = tmp_path / "mrt2_tiny.safetensors"
+  checkpoint.write_bytes(b"weights")
+  path = gptq.calibrate_checkpoint(
+      "mrt2_tiny", checkpoint, device="cpu", group_size=32, frames=4
+  )
+  assert path == calibrated_path(checkpoint, 4, 32)
+
+  def prepared(ckpt):
+    sampler = MagentaRTTorchSampler("mrt2_tiny").eval()
+    sampler.depthformer.load_state_dict(source.depthformer.state_dict())
+    sampler.prepare_for_inference("cpu", bits=4, group_size=32, checkpoint=ckpt)
+    return {k: v for k, v in sampler.depthformer.state_dict().items() if k.endswith("qweight")}
+
+  def layers_changed():
+    a, b = prepared(None), prepared(checkpoint)
+    return [not torch.equal(a[k], b[k]) for k in a]
+
+  changed = layers_changed()
+  assert changed and all(changed)  # every layer was recorded and calibrated
+  checkpoint.write_bytes(b"other weights")
+  assert not any(layers_changed())
+
+
 def test_torchscript_export_roundtrip(tmp_path):
   from magenta_rt.torch.export_libtorch import export_torchscript
 

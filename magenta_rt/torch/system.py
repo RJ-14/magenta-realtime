@@ -57,7 +57,7 @@ from .depthformer import (
     get_depthformer_config,
 )
 from .load_weights import load_checkpoint_weights
-from .quantize import quantize_model
+from .quantize import default_group_size, load_calibrated, quantize_model
 from .spectrostream import SpectroStreamDecoder, SpectroStreamState
 
 logger = logging.getLogger(__name__)
@@ -166,14 +166,22 @@ class MagentaRTTorchSampler(nn.Module):
       device: torch.device | str,
       bits: int | None = 4,
       group_size: int | None = None,
+      checkpoint: str | Path | None = None,
   ) -> "MagentaRTTorchSampler":
     """Quantizes, moves to ``device`` and finalizes the loaded weights.
 
     Quantized layers reach the device one at a time, so the FP32 model never
     needs to fit in VRAM (``mrt2_base`` FP32 is larger than an 8 GB card).
+
+    ``checkpoint`` is the file the weights came from. If ``magenta_rt.torch.gptq``
+    has calibrated it for this format, the calibrated weights are used.
     """
     if bits is not None:
-      quantize_model(self.depthformer, bits=bits, group_size=group_size, device=device)
+      group_size = group_size or default_group_size(bits)
+      tuned = load_calibrated(checkpoint, bits, group_size) if checkpoint else None
+      quantize_model(
+          self.depthformer, bits=bits, group_size=group_size, device=device, tuned=tuned
+      )
     self.to(device)
     self.depthformer.finalize_for_inference()
     return self
@@ -249,7 +257,9 @@ class MagentaRTTorchSystem:
           self.sampler.depthformer, self.sampler.spectrostream, checkpoint
       )
 
-    self.sampler.prepare_for_inference(self.device, bits=bits, group_size=group_size)
+    self.sampler.prepare_for_inference(
+        self.device, bits=bits, group_size=group_size, checkpoint=checkpoint
+    )
 
     self.runner = CUDAGraphFrameRunner(
         self.sampler.depthformer,
@@ -1270,7 +1280,9 @@ class MagentaRTA2ATorchSystem:
     if encoder_checkpoint is not None:
       load_spectrostream_encoder_weights(self.audio_encoder, encoder_checkpoint)
 
-    self.sampler.prepare_for_inference(self.device, bits=bits, group_size=group_size)
+    self.sampler.prepare_for_inference(
+        self.device, bits=bits, group_size=group_size, checkpoint=checkpoint
+    )
     self.audio_encoder.to(self.device)
 
     # Locate INPUT_SPECTROSTREAM slice and token_offset in mrt3_base input_configs
