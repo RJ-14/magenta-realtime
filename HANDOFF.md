@@ -1,0 +1,66 @@
+# Project Handoff — Magenta RealTime Windows CUDA Port
+
+## 1. Repository & Current State
+- **Repo:** `RJ-14/magenta-realtime`
+- **Branch:** `windows-cuda` (pushed to `origin/windows-cuda`, base commit `88817e8`)
+- **Goal:** Run Google's Magenta RealTime (MRT2 & MRT3) in real time (**< 40.0 ms/frame @ 25 Hz**, 1920 stereo samples @ 48 kHz) on Windows, matching the macOS Pro standalone app.
+- **Target Hardware (User's Windows PC):** 16-core Xeon, 64 GB RAM, **NVIDIA Quadro P4000 (8 GB Pascal `sm_61`, no Tensor Cores, 243 GB/s bandwidth, FP16 is 1/64th FP32 speed)**.
+- **Constraint:** Do not modify existing JAX/MLX model code (other than the safe Windows TFLite fallback already in `magenta_rt/musiccoca.py`). Always commit and push changes to `origin/windows-cuda` so the user can `git pull` and run on their Windows PC.
+
+## 2. What Is Built & Verified
+
+### Architecture & Key Files
+- **PyTorch / CUDA model backend (`magenta_rt/torch/`):**
+  - `transformer.py`, `depthformer.py` — Streaming Depthformer (`mrt2_tiny`, `mrt2_small`, `mrt2_base`, `mrt3_base`) with circular KV caches, RoPE, attention sinks, distance-aware dropout, and Gumbel top-k sampling.
+  - `spectrostream.py` — Streaming `SpectroStreamDecoder` (causal Conv2D / overlap-add Conv2DTranspose / stereo `BatchedParallelChannels` / causal overlap-add iSTFT) and `SpectroStreamEncoder` (for MRT3 A2A).
+  - `load_weights.py` — Direct `safetensors.numpy` loader for official JAX `.safetensors` checkpoints (zero JAX dependency on Windows).
+  - `quantize.py` — Pascal-friendly group-wise affine **W4A32 / W8A32** weight-only quantization (FP32 activations & accumulation, skips `to_logits` and `mulan_adapter` at 4-bit).
+  - `cuda_graph_runner.py` — `CUDAGraphFrameRunner` (MRT2) and fused `CUDAGraphA2AFrameRunner` (MRT3 Encoder + Depthformer + Decoder in a single CUDA Graph), plus `prefill_silence()` with state snapshotting.
+  - `system.py` — `MagentaRTTorchSampler`, `MagentaRTTorchSystem`, `MagentaRTA2ATorchSystem`, `MidiNoteTracker`, `StereoRingBuffer`, `WindowsMusicCoCaWrapper`, and `TorchRealtimeEngine`.
+  - `download.py` — In-app/CLI Hugging Face downloader for `mrt2_small`, `mrt2_base`, `mrt3_base`, `encoder.safetensors`, and `musiccoca` resources into `~/Documents/Magenta/magenta-rt-v3/`.
+  - `export_libtorch.py` — Exports quantized stateful TorchScript `.pt` models (`StatefulExportWrapper` / `StatefulA2AExportWrapper`) with 100-frame silent prefill baked into `state_*` buffers.
+- **Custom Pascal CUDA Extension (`core/cuda/`):**
+  - `w4a32_gemv.cu`, `torch_ops.cpp`, `torch_library_ops.cpp`, `setup.py` — 4-row-per-warp coalesced W4A32/W8A32 GEMV kernels, fused RMSNorm, and in-place circular `kv_cache_update` (registered as both pybind11 `magenta_rt_cuda` and `torch.ops.magentart::*` for LibTorch).
+- **Phase A+ Python Real-Time Host + Official React UI (`examples/windows/`):**
+  - `server.py` — FastAPI + WebSocket bridge serving the built `examples/mrt2/ui/dist` React UI (`window.webkit.messageHandlers.auHost` shim), WASAPI audio via `sounddevice`, MIDI, MusicCoCa text prompts, and model downloader.
+  - `a2a_live_windows.py` — Live MRT3 audio-to-audio accompaniment script.
+  - `bench_cuda.py` — Frame latency & stage profiler.
+- **Phase B Native C++20 Host (`core/windows/` & `examples/windows/native/`):**
+  - `cuda_realtime_runner.{h,cpp}`, `wasapi_audio.{h,cpp}` (output + input for MRT3), `winmm_midi.{h,cpp}`, `main.cpp` — Builds `build_win\MagentaRTWindows.exe` using LibTorch CUDA Graphs + WASAPI + WinMM MIDI + WebView2.
+- **Windows MusicCoCa (`magenta_rt/musiccoca.py`):**
+  - Added `tensorflow.lite.python.interpreter.Interpreter` fallback (since `ai_edge_litert` has no Windows wheel). Works natively on Windows with XNNPACK.
+- **Tests:** `tests/test_torch_backend.py` (run with `PYTHONPATH=. .venv/bin/pytest tests/test_torch_backend.py -k "not jax" -q`; 8/8 passing).
+
+### Verified Real-Time Benchmarks on User's Quadro P4000
+| Pipeline | Mode | Mean | P50 | P95 | Status |
+|---|---|---|---|---|---|
+| `mrt2_small` (230M, W4A32, 12 RVQs) | Python CUDA Graph | **16.94 ms** | 17.32 ms | 18.50 ms | REAL-TIME (0.42×) |
+| `mrt2_base` (2.4B, W4A32 g=64, 8 RVQs) | Python CUDA Graph | **28.96 ms** | 28.74 ms | 30.44 ms | REAL-TIME (0.72×) |
+| `mrt2_base` (2.4B, W4A32 g=64, 8 RVQs) | C++ `MagentaRTWindows.exe` | **29.01 ms** | 28.27 ms | 31.22 ms | REAL-TIME (0.73×) |
+| `mrt3_base` (2.4B + Enc + Dec, 8 RVQs) | Fused Python CUDA Graph | **38.26 ms** | 38.01 ms | 39.77 ms | REAL-TIME (0.96×) |
+
+### Verified Numerical Parity
+- `w4a32_linear`: `max_diff = 4.39e-5`, `w8a32_linear`: `max_diff = 4.58e-5`, `rmsnorm`: `0.0`, `kv_cache_update`: `0.0`.
+- `mrt2_base.safetensors` parameter audit: `2,459,163,592 / 2,459,163,592` loaded (`diff = 0`).
+- Full JAX-vs-PyTorch `MagentaRTSampler` parity (randomized weights, wrapping KV cache): `wav max_diff = 0.0000`.
+- `SpectroStreamDecoder` on real `mrt2_base.safetensors` with `SILENT_SPECTROSTREAM_TOKENS`: `peak = 1.54e-7` (perfect digital silence).
+- 35-frame `CUDAGraphFrameRunner` vs eager parity (crossing 26-frame KV-cache wrap): `tok_diff = 0`, `wav_diff = 1.13e-5`.
+
+## 3. Most Recent Fix & Immediate Next Steps
+- **Root cause of earlier echoey / non-musical output:** `mrt2_base` has a 20-second (500-frame) receptive field and sounded echoey/slurred when started from a cold zero KV cache. Adding **100-frame silent prefill** (matching the Mac app's `prefill_silence` using `SILENT_SPECTROSTREAM_TOKENS` via `forced_output`) fixed the offline WAV quality ("pretty good now actually").
+- **Commit `88817e8` (just pushed, NOT YET live-tested by user):** Wired 100-frame silent prefill into `CUDAGraphFrameRunner`, `TorchRealtimeEngine` (startup + `select_model_async`), `export_libtorch.py` (baked into `.pt` `state_*` buffers), and `CudaRealtimeRunner` (snapshots initial buffers on load so `reset_buffers()` restores prefilled state).
+
+### What to do next with the user:
+1. **Verify live real-time audio quality** after `git pull`:
+   - Quick test (no C++ rebuild): `python examples\windows\server.py --model mrt2_base --bits 4 --group-size 64` -> open `http://127.0.0.1:8765`, enter a prompt, press Play.
+   - Native C++ test: re-export `python -m magenta_rt.torch.download mrt2_base --export`, rebuild `cmake --build build_win --config Release`, and launch `build_win\MagentaRTWindows.exe exports\mrt2_base_w4a32_q8.pt`.
+2. **If `mrt2_base` W4A32 sounds noticeably noisier live than the W8A32 offline WAV:**
+   - Either compare against lossless 8-bit `mrt2_small` (`--model mrt2_small --bits 8`, ~22 ms real-time on P4000), or port calibrated 4-bit GPTQ quantization from `magenta_rt/mlx/gptq.py` into `magenta_rt/torch/quantize.py`.
+3. **Verify full interactive features:** on-screen keyboard / MIDI notes, MusicCoCa text prompt blending, Open Folder, `selectModel` hot-swapping, and MRT3 live audio-to-audio accompaniment (`examples/windows/a2a_live_windows.py` and `MagentaRTWindows.exe`).
+
+## 4. User's Windows Environment & Notes
+- Repo path on Windows: `C:\Users\Administrator\dev\mr` with Python 3.12 `.venv` (`torch==2.6.0+cu124`, `magenta_rt_cuda`, `tensorflow`, `sentencepiece`, `huggingface_hub`, `librosa`, `resampy`, `soundfile`, `sounddevice`).
+- Downloaded checkpoints/resources live in `~/Documents/Magenta/magenta-rt-v3/` (`mrt2_base.safetensors` and `resources/musiccoca/` are already downloaded).
+- CUDA Toolkit 12.4 + VS 2022 Build Tools installed (`x64 Native Tools Command Prompt for VS 2022`; set `DISTUTILS_USE_SDK=1` if rebuilding `core/cuda`).
+- React UI (`examples/mrt2/ui/dist`) is already built.
+- User prefers concise responses and exact Windows commands; avoid multiline `python -c` commands (PowerShell breaks on them).
