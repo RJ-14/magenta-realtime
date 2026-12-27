@@ -346,7 +346,7 @@ def load_calibrated(
   """Loads calibrated weights, or returns ``None`` if there are none that fit."""
   path = calibrated_path(checkpoint, bits, group_size)
   if not path.exists():
-    if bits == 4:
+    if bits == 4 and Path(checkpoint).stem != "mrt3_base":  # gptq can't calibrate MRT3
       logger.info(
           "Using plain 4-bit rounding. For better sound at the same speed, run "
           "`python -m magenta_rt.torch.gptq` once for this model."

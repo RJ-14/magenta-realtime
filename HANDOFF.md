@@ -90,8 +90,14 @@ Average of two alternating 200-frame runs per version, untrained weights, silent
 - **`mrt2_small` now runs in 8-bit.** The user heard it as "soundscapey" in 4-bit. Mean prompt match over 6 clips each (cloud CPU; 4-bit g=64, 8-bit, FP32): piano 0.70, 0.75, 0.75; funk 0.78, 0.85, 0.84. `quantize.model_format()` picks the format per model, also when switching models in the UI, which used to keep the first model's group size. The native export is now `mrt2_small_w8a32_q12.pt`.
 - **P4000 check:** 6 clips each, 4-bit to 8-bit: piano 0.62 to 0.71, funk 0.73 to 0.80 (FP32: 0.70 and 0.83). 8-bit takes 12.0 ms per frame (4-bit 9.9, FP32 16.2), about 15 ms on a hot card.
 - `a2a_live_windows.py --bench 100` with the real MRT3 weights: mean 29.3 ms, slowest 33.1 ms, silent input. Live MRT3 audio is still untested.
-- The server UI no longer lists MRT3, which it can't run: MRT3 needs live audio input and has its own script, `a2a_live_windows.py`. The native app does run MRT3.
 - Removing all prompts keeps the last style, like the Mac app. It used to switch to a built-in piano style.
+
+## 2f. MRT3 in the Server Page (Claude, 2026-12-27)
+
+- `TorchRealtimeEngine` runs MRT3 with live input (`magenta_rt/torch/live_input.py`). `server.py` injects a "Live input" bar into both the simple page and the prebuilt React page, so no UI rebuild is needed.
+- **Pacing:** the input stream sets the pace. The output starts behind a cushion of 10, 20 or 40 ms (the buffer setting), rebuilds it after a dropout, and both rings are trimmed so delay can't build up.
+- **Switching:** the old model is freed before the new one loads. If the new one fails, the old one is loaded again and the page shows the error. MRT2 and MRT3 keep their own temperature, top-k and prompt strength.
+- **P4000 check with a real microphone (output muted, sound not judged):** MRT3 for 60 s: mean 24.0 ms, slowest 31.2 ms, no dropouts. Changing input, channel and role while playing caused 2 dropouts in 61 s. Switching takes 85 to 110 s, and GPU memory didn't grow over four switches.
 
 ## 3. Most Recent Fix & Immediate Next Steps
 - **Root cause of earlier echoey / non-musical output:** `mrt2_base` has a 20-second (500-frame) receptive field and sounded echoey/slurred when started from a cold zero KV cache. Adding **100-frame silent prefill** (matching the Mac app's `prefill_silence` using `SILENT_SPECTROSTREAM_TOKENS` via `forced_output`) fixed the offline WAV quality ("pretty good now actually").

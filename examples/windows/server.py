@@ -72,8 +72,9 @@ _WS_BRIDGE_SHIM = """
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
-        if (msg.kind === 'state' && typeof window.updateState === 'function') {
-          window.updateState(msg.payload);
+        if (msg.kind === 'state') {
+          window.dispatchEvent(new CustomEvent('mrt-state', {detail: msg.payload}));
+          if (typeof window.updateState === 'function') window.updateState(msg.payload);
         } else if (msg.kind === 'event' && typeof window.handleNativeEvent === 'function') {
           window.handleNativeEvent(msg.payload);
         }
@@ -100,14 +101,102 @@ _WS_BRIDGE_SHIM = """
 </script>
 """
 
+_LIVE_INPUT_PANEL = """
+<style>
+  body:has(#mrtLive:not([hidden])) { display: flex; flex-direction: column; }
+  body:has(#mrtLive:not([hidden])) > #root { flex: 1; min-height: 0; height: auto; }
+  #mrtLive { order: -1; flex: none; display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center;
+    padding: 10px 16px; background: #232428; border-bottom: 1px solid #3a3c42; color: #e8ecf2;
+    font: 13px system-ui, sans-serif; }
+  #mrtLive[hidden], #mrtLive [hidden] { display: none; }
+  #mrtLive label { display: flex; gap: 8px; align-items: center; width: auto; font-size: 13px; color: #b9bec8; }
+  #mrtLive select { background: #36373a; color: #fff; border: 1px solid #55585f; border-radius: 6px;
+    padding: 5px 8px; font: inherit; max-width: 260px; }
+  #mrtLive select:focus-visible, #mrtLive input:focus-visible { outline: 2px solid #72f5d5; outline-offset: 1px; }
+  #mrtLive input[type=range] { flex: none; width: 110px; accent-color: #72f5d5; }
+  #mrtLive output { min-width: 48px; font-variant-numeric: tabular-nums; }
+  #mrtLive .meter { width: 90px; height: 8px; border-radius: 4px; background: #111214; overflow: hidden; }
+  #mrtLive .meter div { height: 100%; width: 0; background: #72f5d5; }
+  #mrtLive .meter div.hot { background: #ff6b6b; }
+  #mrtLive .note { flex-basis: 100%; color: #b9bec8; }
+  #mrtLive .error { color: #ff9b9b; }
+</style>
+<section id="mrtLive" aria-label="Live input" hidden>
+  <strong id="mrtLiveTitle">Live input</strong>
+  <label class="ctl">Input <select id="mrtDevice"></select></label>
+  <label class="ctl">Channel <select id="mrtChannel">
+    <option value="stereo">Both</option><option value="left">Left only</option><option value="right">Right only</option>
+  </select></label>
+  <label class="ctl">Input level <input id="mrtGain" type="range" min="-20" max="40" step="1"><output id="mrtGainVal"></output></label>
+  <span class="ctl meter" role="img" aria-label="Input meter"><div id="mrtMeter"></div></span>
+  <label class="ctl">It plays <select id="mrtRole"></select></label>
+  <span class="note" id="mrtNote" role="status"></span>
+</section>
+<script>
+(function() {
+  const $ = (id) => document.getElementById(id);
+  const panel = $('mrtLive');
+  document.body.appendChild(panel);
+  const send = (value) => window.webkit.messageHandlers.auHost.postMessage({type: 'liveInput', value});
+  const roleNames = {other: 'melody / chords'};
+  const label = (role) => role.split('+').map((r) => roleNames[r] || r).join(' + ');
+  const fill = (select, items, current) => {
+    const key = JSON.stringify(items);
+    if (select.dataset.items !== key) {
+      select.dataset.items = key;
+      select.replaceChildren(...items.map(([value, text]) => new Option(text, value)));
+    }
+    if (document.activeElement !== select || select.value === '') select.value = current;
+  };
+  const showGain = () => { $('mrtGainVal').textContent = ($('mrtGain').value > 0 ? '+' : '') + $('mrtGain').value + ' dB'; };
+  $('mrtDevice').onchange = (e) => {
+    const v = e.target.value;
+    send({device: v === 'default' ? null : v === 'none' ? 'none' : Number(v)});
+  };
+  $('mrtChannel').onchange = (e) => send({channel: e.target.value});
+  $('mrtRole').onchange = (e) => send({role: e.target.value});
+  $('mrtGain').oninput = (e) => { showGain(); send({gainDb: Number(e.target.value)}); };
+
+  let live = {}, loading = null, error = null, level = 0;
+  window.addEventListener('mrt-state', ({detail: s}) => {
+    if ('liveInput' in s) live = s.liveInput;
+    if ('loadingModel' in s) loading = s.loadingModel;
+    if ('modelError' in s) error = s.modelError;
+    if (s.metrics) level = s.metrics.inputLevel || 0;
+    const active = !!live.active && !loading;
+    panel.hidden = !(active || loading || error);
+    if (panel.hidden) return;
+    panel.querySelectorAll('.ctl').forEach((el) => { el.hidden = !active; });
+    $('mrtLiveTitle').hidden = !active;
+    const note = $('mrtNote');
+    const problem = error || (active && live.error);
+    note.className = 'note' + (problem && !loading ? ' error' : '');
+    note.textContent = loading ? 'Loading ' + loading + '. This can take a minute or two.'
+      : problem ? problem
+      : 'Press play, then make music: the model plays along. Use headphones, so it doesn\\'t hear itself.';
+    if (!active) return;
+    fill($('mrtDevice'), [['default', 'Windows default'], ...live.devices.map((d) => [String(d.id), d.name]), ['none', 'No input']],
+      live.device === null ? 'default' : String(live.device));
+    fill($('mrtRole'), live.roles.map((r) => [r, label(r)]), live.role);
+    if (document.activeElement !== $('mrtChannel')) $('mrtChannel').value = live.channel;
+    if (document.activeElement !== $('mrtGain')) { $('mrtGain').value = live.gainDb; showGain(); }
+    // -60 dB to 0 dB across the meter.
+    const db = 20 * Math.log10(Math.max(level, 1e-6));
+    $('mrtMeter').style.width = Math.max(0, Math.min(100, 100 + db / 0.6)) + '%';
+    $('mrtMeter').className = level >= 0.99 ? 'hot' : '';
+  });
+})();
+</script>
+"""
+
 _FALLBACK_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <title>Magenta RealTime — Windows CUDA Host</title>
 <style>
-  body { font-family: system-ui, sans-serif; background: #111318; color: #e8ecf2; margin: 0; padding: 24px; }
-  .card { max-width: 760px; margin: 0 auto; background: #1a1e27; border: 1px solid #2b3242; border-radius: 12px; padding: 24px; }
+  body { font-family: system-ui, sans-serif; background: #111318; color: #e8ecf2; margin: 0; }
+  .card { box-sizing: border-box; width: min(760px, calc(100% - 48px)); margin: 24px auto; background: #1a1e27; border: 1px solid #2b3242; border-radius: 12px; padding: 24px; }
   h1 { margin-top: 0; font-size: 20px; }
   .row { display: flex; gap: 12px; align-items: center; margin: 12px 0; }
   input[type=text] { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #394256; background: #0f1218; color: #fff; }
@@ -119,6 +208,7 @@ _FALLBACK_HTML = """<!doctype html>
   .metric .lbl { font-size: 12px; color: #94a3b8; }
   label { width: 180px; font-size: 14px; color: #cbd5e1; }
   input[type=range] { flex: 1; }
+  #modelSelect { padding: 8px; border-radius: 8px; border: 1px solid #394256; background: #0f1218; color: #fff; }
 </style>
 </head>
 <body>
@@ -128,7 +218,7 @@ _FALLBACK_HTML = """<!doctype html>
   <div class="row">
     <button id="playBtn">Play</button>
     <button id="resetBtn" style="background:#334155;">Reset State</button>
-    <span id="modelLbl" style="color:#94a3b8;font-size:13px;"></span>
+    <label for="modelSelect" style="width:auto;">Model</label><select id="modelSelect"></select>
   </div>
   <div class="row">
     <input id="promptInput" type="text" value="warm analog synth pads" />
@@ -147,8 +237,10 @@ _FALLBACK_HTML = """<!doctype html>
 """ + _WS_BRIDGE_SHIM + """
 <script>
   let playing = false;
+  let modelName = '';
   const post = (m) => window.webkit.messageHandlers.auHost.postMessage(m);
   document.getElementById('playBtn').onclick = () => post({type: 'togglePlay', value: !playing});
+  document.getElementById('modelSelect').onchange = (e) => post({type: 'selectModel', name: e.target.value});
   document.getElementById('resetBtn').onclick = () => post({type: 'resetModel'});
   document.getElementById('applyPromptBtn').onclick = () => {
     const text = document.getElementById('promptInput').value;
@@ -182,7 +274,11 @@ _FALLBACK_HTML = """<!doctype html>
     const btn = document.getElementById('playBtn');
     btn.textContent = playing ? 'Stop' : 'Play';
     btn.className = playing ? 'stop' : '';
-    if (s.modelName) document.getElementById('modelLbl').textContent = 'Model: ' + s.modelName;
+    const models = document.getElementById('modelSelect');
+    if (s.localModels) models.replaceChildren(...s.localModels.map((m) => new Option(m, m)));
+    if (s.modelName) modelName = s.modelName;
+    if (s.loadingModel !== undefined) models.disabled = !!s.loadingModel;
+    if (s.localModels || s.modelName || s.loadingModel === null) models.value = modelName;
     if (s.metrics) {
       document.getElementById('mFrameMs').textContent = (s.metrics.frameMs ?? 0).toFixed(1) + ' ms';
       document.getElementById('mRtf').textContent = (s.metrics.generationRtf ?? 0).toFixed(2) + 'x';
@@ -224,6 +320,8 @@ def _handle_ui_message(
     engine.set_playing(not engine.is_playing if val is None else bool(val))
   elif mtype == "param":
     engine.set_param(int(msg["index"]), float(msg["value"]))
+  elif mtype == "liveInput":
+    engine.set_live_input(msg["value"])
   elif mtype == "textPrompts":
     seq = msg.get("seq")
     on_applied = None if seq is None else (lambda: send_event("promptsApplied", seq))
@@ -280,12 +378,15 @@ def create_app(
   async def serve_index() -> HTMLResponse:
     if has_built_ui:
       html = index_html_path.read_text(encoding="utf-8")
+      # At the very end: "</body>" may also occur inside the bundled scripts.
+      head, end, tail = html.rpartition("</body>")
+      html = head + _LIVE_INPUT_PANEL + end + tail if end else html + _LIVE_INPUT_PANEL
       if "</head>" in html:
         html = html.replace("</head>", _WS_BRIDGE_SHIM + "\n</head>", 1)
       else:
         html = _WS_BRIDGE_SHIM + html
       return HTMLResponse(html)
-    return HTMLResponse(_FALLBACK_HTML)
+    return HTMLResponse(_FALLBACK_HTML.replace("</body>", _LIVE_INPUT_PANEL + "</body>"))
 
   @app.get("/api/state")
   async def api_state() -> dict[str, Any]:
@@ -313,6 +414,8 @@ def create_app(
       while True:
         now = engine.get_ui_telemetry()
         changed = {k: v for k, v in now.items() if k not in last or last[k] != v}
+        if last and "paramsRevision" in changed:  # switched between MRT2 and MRT3
+          changed["params"] = engine.ui_params()
         if changed and outbox.qsize() < 8:  # don't pile up behind a slow client
           outbox.put_nowait({"kind": "state", "payload": changed})
           last = now
@@ -350,7 +453,7 @@ def main() -> None:
       "--model",
       default="mrt2_small",
       choices=["mrt2_small", "mrt2_base", "mrt2_tiny", "mrt3_base"],
-      help="MRT2 model to run (default: mrt2_small).",
+      help="Model to run (default: mrt2_small). mrt3_base plays along with live input.",
   )
   parser.add_argument("--checkpoint", type=str, default=None, help="Path to .safetensors checkpoint.")
   parser.add_argument("--resources", type=str, default=None, help="Path to resources/ dir containing musiccoca/.")
@@ -358,30 +461,25 @@ def main() -> None:
   parser.add_argument("--device", type=str, default=None, help="cuda or cpu (default: auto).")
   parser.add_argument("--bits", type=int, default=None, choices=[0, 4, 8], help="Weight quantization bits (default: best for the model; 0=FP32).")
   parser.add_argument("--group-size", type=int, default=None, help="Quantization group size (default: best for the model).")
-  parser.add_argument("--active-codebooks", type=int, default=None, help="Active RVQ codebooks (default: all 12; fewer is faster but follows prompts less well).")
+  parser.add_argument("--active-codebooks", type=int, default=None, help="Active RVQ codebooks (default: all 12, or 8 for mrt3_base; fewer is faster but follows prompts less well).")
   parser.add_argument("--no-cuda-graph", action="store_true", help="Disable CUDA Graph capture.")
   parser.add_argument("--no-audio", action="store_true", help="Disable local audio playback.")
   parser.add_argument("--ui-dir", type=Path, default=None, help="Folder with a built React UI (default: examples/mrt2/ui/dist).")
   parser.add_argument("--host", default="127.0.0.1")
   parser.add_argument("--port", type=int, default=8765)
   args = parser.parse_args()
-  if args.model == "mrt3_base":
-    parser.error(
-        "MRT3 plays along with live audio, so it has its own script: "
-        "python examples/windows/a2a_live_windows.py --auto-download"
-    )
 
   logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
   ckpt = args.checkpoint
   res_dir = args.resources
-  if args.auto_download and args.model in ("mrt2_small", "mrt2_base"):
+  if args.auto_download and args.model != "mrt2_tiny":
     from magenta_rt.torch.download import download_model, get_resources_dir
     ckpt = str(download_model(args.model, progress_cb=lambda f, m: logger.info("[%d%%] %s", int(f * 100), m)))
     res_dir = res_dir or str(get_resources_dir())
   else:
     from magenta_rt.torch.download import get_checkpoint_path, get_resources_dir
-    if ckpt is None and args.model in ("mrt2_small", "mrt2_base"):
+    if ckpt is None and args.model != "mrt2_tiny":
       candidate = get_checkpoint_path(args.model)
       if candidate.exists():
         ckpt = str(candidate)

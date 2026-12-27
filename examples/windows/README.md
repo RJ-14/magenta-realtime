@@ -101,7 +101,15 @@ See [examples/windows/native/README.md](native/README.md).
 
 ### 3. Run MRT3 Live Audio-to-Audio Accompaniment
 
-Download `mrt3_base.safetensors`, `spectrostream/encoder.safetensors`, and `musiccoca/` from Hugging Face (`google/magenta-realtime-3`), then jam live (use headphones):
+**In the same page:** start the server as above and pick `mrt3_base` in the model menu (or start with `--model mrt3_base`; add `--auto-download` to fetch the model first). A "Live input" bar appears at the top:
+
+- **Input** and **Channel:** your microphone or audio interface. For a mono instrument on one jack, choose "Left only" or "Right only".
+- **Input level:** gain before the model hears you. Keep the meter high but out of the red.
+- **It plays:** the part the model adds, such as bass or drums.
+
+Press play and make music. Use headphones, otherwise the model hears itself through the microphone. Switching between MRT2 and MRT3 reloads the model, because an 8 GB card can't hold both. Temperature, top-k and prompt strength are remembered separately for each family. MIDI notes and "No Drums" don't steer MRT3.
+
+**As a separate script:** download `mrt3_base.safetensors`, `spectrostream/encoder.safetensors`, and `musiccoca/` from Hugging Face (`google/magenta-realtime-3`), then jam live (use headphones):
 
 ```bat
 python examples\windows\a2a_live_windows.py ^
