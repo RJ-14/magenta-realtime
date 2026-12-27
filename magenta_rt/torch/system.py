@@ -67,6 +67,7 @@ SAMPLE_RATE = 48_000
 FRAME_SAMPLES = 1920  # 40 ms @ 48 kHz (25 Hz)
 NUM_CHANNELS = 2
 MRT2_MODELS = ("mrt2_small", "mrt2_base", "mrt2_tiny")
+MRT3_MODEL = "mrt3_base"  # plays along with live audio input
 MUSICCOCA_RVQ_LEVELS = 12
 MUSICCOCA_MASKED_TAIL_LEVELS = 0
 # MRT3 is steered by the 6 coarsest style levels (style_rvq_levels=6 in mlx/system.py).
@@ -444,6 +445,13 @@ class StereoRingBuffer:
       self._avail += to_write
       return to_write
 
+  def skip(self, n: int) -> None:
+    """Drops the ``n`` oldest samples."""
+    with self._lock:
+      n = max(0, min(n, self._avail))
+      self._read_pos = (self._read_pos + n) % self.capacity
+      self._avail -= n
+
   def read(self, n: int) -> tuple[np.ndarray, int]:
     out = np.zeros((n, 2), dtype=np.float32)
     with self._lock:
@@ -582,6 +590,14 @@ MAX_PROMPTS = 6
 # Buffered audio (in samples) below which the next frame is generated, for each
 # ``buffersize`` setting. Same steps as the Mac app: ~43 / 85 / 171 ms.
 _BUFFER_TARGETS = (2048, 4096, 8192)
+# MRT3 answers live playing, so it buffers as little as possible: this much audio
+# (10 / 20 / 40 ms) absorbs frames that finish late.
+_LIVE_CUSHIONS = (480, 960, 1920)
+# Sampling settings that differ between MRT2 (False) and MRT3 (True).
+_SAMPLING_DEFAULTS = {
+    False: {"temperature": 1.3, "top_k": 40, "cfg_musiccoca": 3.0},
+    True: {"temperature": 1.0, "top_k": 30, "cfg_musiccoca": 1.4},
+}
 
 
 def _raise_thread_priority() -> None:
@@ -683,8 +699,9 @@ class TorchRealtimeEngine:
     self.use_cuda_graph = use_cuda_graph
     self.enable_audio = enable_audio
     self.audio_device = audio_device
+    self.device = device
 
-    self.system = self._build_system(
+    self.system: MagentaRTTorchSystem | MagentaRTA2ATorchSystem = self._build_system(
         model_name, self.checkpoint_path, device, bits, group_size, num_active_codebooks
     )
     self.musiccoca = WindowsMusicCoCaWrapper(self.resources_dir)
@@ -693,7 +710,17 @@ class TorchRealtimeEngine:
     self.ring_buffer = StereoRingBuffer(capacity_frames=FRAME_SAMPLES * 16)
 
     self._params_lock = threading.Lock()
-    self.params = EngineParams()
+    self.params = EngineParams(**_SAMPLING_DEFAULTS[self.is_live_model])
+    # Settings of the other model family, restored when switching back to it.
+    self._other_sampling = dict(_SAMPLING_DEFAULTS[not self.is_live_model])
+    self._params_revision = 0  # counts changes that didn't come from the UI
+    from .live_input import LiveInput  # imports this module
+
+    self.role = "bass"
+    self.live_input = LiveInput()
+    self._input_devices: list[dict[str, Any]] = []
+    self._loading_model: str | None = None
+    self._model_error: str | None = None
     self._prompts: list[dict[str, Any]] = [{"text": "warm analog synth pads", "weight": 1.0}]
     self._user_set_prompts = False
     self._musiccoca_tokens: list[int] = list(DEFAULT_PIANO_MUSICCOCA_TOKENS)
@@ -734,11 +761,29 @@ class TorchRealtimeEngine:
       bits: int | None = None,
       group_size: int | None = None,
       num_active_codebooks: int | None = None,
-  ) -> MagentaRTTorchSystem:
+  ) -> MagentaRTTorchSystem | MagentaRTA2ATorchSystem:
     """``bits`` None picks the best format for the model; 0 means FP32."""
     if bits is None:
       bits, best_group_size = model_format(name)
       group_size = group_size or best_group_size
+    if name == MRT3_MODEL:
+      from .download import get_encoder_checkpoint_path
+
+      # The encoder sits in the same download folder as the model.
+      root = checkpoint.parent.parent if checkpoint is not None else None
+      encoder = get_encoder_checkpoint_path(root)
+      if checkpoint is not None and not encoder.exists():
+        raise FileNotFoundError(f"MRT3 also needs {encoder}; download the model again")
+      return MagentaRTA2ATorchSystem(
+          checkpoint=checkpoint,
+          encoder_checkpoint=encoder if checkpoint is not None else None,
+          device=device,
+          bits=bits or None,
+          group_size=group_size,
+          active_codebooks=num_active_codebooks or 8,
+          use_cuda_graph=self.use_cuda_graph,
+          load_musiccoca=False,  # the engine has its own
+      )
     system = MagentaRTTorchSystem(
         size=name,
         checkpoint=checkpoint,
@@ -754,6 +799,10 @@ class TorchRealtimeEngine:
     return system
 
   @property
+  def is_live_model(self) -> bool:
+    return self.model_name == MRT3_MODEL
+
+  @property
   def is_playing(self) -> bool:
     return self._playing
 
@@ -767,6 +816,9 @@ class TorchRealtimeEngine:
     self._prompt_thread.start()
     if self.enable_audio:
       self._start_audio_stream()
+      self._input_devices = self.live_input.list_devices()
+      if self.is_live_model:
+        self.live_input.open()
       if self.midi_input.list_ports():
         self.midi_input.open(0)
 
@@ -774,6 +826,7 @@ class TorchRealtimeEngine:
     self.set_playing(False)
     self._stop_event.set()
     self.midi_input.close()
+    self.live_input.close()
     with self._prompt_cond:
       self._prompt_cond.notify_all()
     if self._audio_stream is not None:
@@ -795,6 +848,8 @@ class TorchRealtimeEngine:
     if playing == self._playing:
       return
     self._primed = False
+    self.live_input.capturing = playing
+    self.live_input.ring.clear()
     self._playing = playing
     self.ring_buffer.clear()
 
@@ -837,7 +892,29 @@ class TorchRealtimeEngine:
 
   def reset_params(self) -> None:
     with self._params_lock:
-      self.params = EngineParams()
+      self.params = EngineParams(**_SAMPLING_DEFAULTS[self.is_live_model])
+
+  def set_live_input(self, settings: dict[str, Any]) -> None:
+    """Applies the MRT3 settings in ``settings``: device, channel, gainDb, role."""
+    from magenta_rt.config import ROLE_NAMES
+    from .live_input import CHANNEL_MODES, MAX_GAIN_DB, NO_INPUT
+
+    live = self.live_input
+    if settings.get("role") in ROLE_NAMES:
+      self.role = settings["role"]
+    if settings.get("channel") in CHANNEL_MODES:
+      live.channel = settings["channel"]
+    if "gainDb" in settings:
+      gain_db = float(settings["gainDb"])
+      if math.isfinite(gain_db):
+        live.gain_db = max(-MAX_GAIN_DB, min(MAX_GAIN_DB, gain_db))
+    if "device" in settings:
+      device = settings["device"]
+      if device is not None and device != NO_INPUT:
+        device = int(device)
+      live.device = device
+      if self.is_live_model and self.enable_audio:
+        live.open()
 
   def set_text_prompts(
       self,
@@ -926,42 +1003,89 @@ class TorchRealtimeEngine:
     threading.Thread(target=_worker, daemon=True).start()
 
   def select_model_async(self, name: str) -> None:
-    """Hot-swaps the active MRT2 model to a locally downloaded checkpoint."""
-    if name not in MRT2_MODELS:
-      logger.warning("This app can't run %r, only the MRT2 models", name)
+    """Hot-swaps the active model to a locally downloaded checkpoint."""
+    if name not in (*MRT2_MODELS, MRT3_MODEL):
+      logger.warning("Unknown model %r", name)
       return
+    if name == self.model_name and self._loading_model is None and self.system is not None:
+      return
+    self._loading_model = name
+    self._model_error = None
     self._pending_model = name
 
   def _switch_model(self, name: str) -> None:
     """Runs on the inference thread, so nothing else is using the GPU."""
+    try:
+      self._replace_system(name)
+    except Exception as e:
+      logger.exception("Failed to switch model to %s", name)
+      self._model_error = f"Could not load {name}: {e}"
+    finally:
+      if self._pending_model is None:
+        self._loading_model = None
+      gc.collect()
+      gc.freeze()
+
+  def _replace_system(self, name: str) -> None:
     from .download import get_checkpoint_path
 
-    self._primed = False
-    self.ring_buffer.clear()
     checkpoint: Path | None = get_checkpoint_path(name)
     if not checkpoint.exists():
       if name != "mrt2_tiny":
-        logger.error("Cannot switch to %s: %s does not exist", name, checkpoint)
-        return
+        raise FileNotFoundError(f"{checkpoint} does not exist")
       checkpoint = None
+
+    self._primed = False
+    self.ring_buffer.clear()
+    self.live_input.close()
+    # An 8 GB card has no room for two models, so the old one goes first.
+    self.system = None
+    self._free_memory()
+    error = None
     try:
       # Formats given at startup were meant for the first model, not for this one.
-      self.system = self._build_system(name, checkpoint, str(self.system.device))
-    except Exception:
-      logger.exception("Failed to switch model to %s", name)
-      return
+      system = self._build_system(name, checkpoint, self.device)
+    except Exception as e:
+      logger.exception("Building %s failed; going back to %s", name, self.model_name)
+      error = str(e)
+    if error is not None:  # outside "except", whose traceback keeps memory alive
+      self._free_memory()
+      self.system = self._build_system(self.model_name, self.checkpoint_path, self.device)
+      if self.is_live_model and self.enable_audio:
+        self.live_input.open()
+      raise RuntimeError(error)
+    was_live = self.is_live_model
+    self.system = system
     self.model_name = name
     self.checkpoint_path = checkpoint
     self._reset_requested.clear()
+    if was_live != self.is_live_model:
+      with self._params_lock:
+        mine = {key: getattr(self.params, key) for key in self._other_sampling}
+        for key, value in self._other_sampling.items():
+          setattr(self.params, key, value)
+        self._other_sampling = mine
+      self._params_revision += 1
+    if self.is_live_model and self.enable_audio:
+      self.live_input.open()
+    else:  # a device picked while the model was loading may have opened it
+      self.live_input.close()
     logger.info("Switched active model to %s", name)
+
+  @staticmethod
+  def _free_memory() -> None:
+    gc.unfreeze()
+    gc.collect()
+    if torch.cuda.is_available():
+      torch.cuda.empty_cache()
 
   def _list_local_models(self) -> list[str]:
     from .download import list_local_checkpoints
 
     now = time.monotonic()
     if now - self._local_models_time > 2.0:  # the UI asks 20 times a second
-      # MRT3 checkpoints share the folder, but they need live audio input.
-      self._local_models = [m for m in list_local_checkpoints() if m in MRT2_MODELS]
+      known = (*MRT2_MODELS, MRT3_MODEL)
+      self._local_models = [m for m in list_local_checkpoints() if m in known]
       self._local_models_time = now
     return sorted({*self._local_models, self.model_name})
 
@@ -981,6 +1105,7 @@ class TorchRealtimeEngine:
           "bufferAvail": self.ring_buffer.available,
           "bufferCap": target + FRAME_SAMPLES,
           "droppedFrames": self._dropped_frames,
+          "inputLevel": round(self.live_input.level, 3),
       }
       waveform = list(self._last_waveform)
     return {
@@ -993,7 +1118,30 @@ class TorchRealtimeEngine:
         "activeNotes": self.midi_tracker.active_notes(),
         "metrics": metrics,
         "waveform": waveform,
+        "paramsRevision": self._params_revision,
+        "loadingModel": self._loading_model,
+        "modelError": self._model_error,
+        "liveInput": self._live_input_state(),
     }
+
+  def _live_input_state(self) -> dict[str, Any]:
+    from magenta_rt.config import ROLE_NAMES
+
+    live = self.live_input
+    return {
+        "active": self.is_live_model,
+        "devices": self._input_devices,
+        "device": live.device,
+        "channel": live.channel,
+        "gainDb": live.gain_db,
+        "role": self.role,
+        "roles": list(ROLE_NAMES),
+        "error": live.error,
+    }
+
+  def ui_params(self) -> dict[str, Any]:
+    with self._params_lock:
+      return {key: getattr(self.params, field) for field, key in _UI_PARAMS.values()}
 
   def _resources_missing(self) -> bool:
     return not self.musiccoca.available and self.model_name != "mrt2_tiny"
@@ -1003,14 +1151,13 @@ class TorchRealtimeEngine:
     from .download import get_download_root
 
     with self._params_lock:
-      params = {key: getattr(self.params, field) for field, key in _UI_PARAMS.values()}
       prompts = [dict(x) for x in self._prompts]
     state = self.get_ui_telemetry()
     state.update(
-        remoteModels=["mrt2_small", "mrt2_base"],
+        remoteModels=["mrt2_small", "mrt2_base", MRT3_MODEL],
         downloadPath=str(get_download_root()),
         midiSources=self.midi_input.sources(),
-        params=params,
+        params=self.ui_params(),
     )
     # Until a user has chosen prompts the UI owns them: it sends its own defaults.
     if self._user_set_prompts:
@@ -1027,6 +1174,8 @@ class TorchRealtimeEngine:
       return np.zeros((frames, NUM_CHANNELS), dtype=np.float32)
     # Start only once the buffer is full, otherwise playback opens with dropouts.
     if not self._primed:
+      if self.is_live_model:  # primed by the inference thread
+        return np.zeros((frames, NUM_CHANNELS), dtype=np.float32)
       if self.ring_buffer.available < self._buffer_target():
         return np.zeros((frames, NUM_CHANNELS), dtype=np.float32)
       self._primed = True
@@ -1035,6 +1184,8 @@ class TorchRealtimeEngine:
     if n_read < frames:
       with self._metrics_lock:
         self._dropped_frames += 1
+      if self.is_live_model:
+        self._primed = False  # rebuild the cushion, or every frame would be late
 
     p = self.params
     silent = p.mute or p.bypass or (p.midi_gate and not self.midi_tracker.any_active())
@@ -1115,6 +1266,10 @@ class TorchRealtimeEngine:
         name, self._pending_model = self._pending_model, None
         self._switch_model(name)
         continue
+      if self.system is None:  # neither the new nor the old model could be loaded
+        self._playing = False
+        time.sleep(0.02)
+        continue
       if self._reset_requested.is_set():
         self._reset_requested.clear()
         self.system.reset()
@@ -1123,16 +1278,59 @@ class TorchRealtimeEngine:
       if not self._playing:
         time.sleep(0.005)
         continue
+      if self.is_live_model:
+        self._run_guarded(self._play_along)
+        continue
       excess = self.ring_buffer.available - self._buffer_target()
       if excess >= 0:
         time.sleep(min(0.005, max(0.001, excess / SAMPLE_RATE)))
         continue
-      try:
-        self._generate_next_frame()
-      except Exception:
-        logger.exception("Generating a frame failed; stopping playback")
-        self.set_playing(False)
-        self._reset_requested.set()
+      self._run_guarded(self._generate_next_frame)
+
+  def _run_guarded(self, step: Callable[[], None]) -> None:
+    try:
+      step()
+    except Exception:
+      logger.exception("Generating a frame failed; stopping playback")
+      self.set_playing(False)
+      self._reset_requested.set()
+
+  def _play_along(self) -> None:
+    """Turns the next 40 ms of live input into 40 ms of accompaniment."""
+    epoch = self.ring_buffer.epoch
+    cushion = _LIVE_CUSHIONS[self.params.buffer_size_idx]
+    if self.live_input.is_live:
+      block = self.live_input.next_block()  # the input sets the pace
+    elif self.ring_buffer.available < cushion + FRAME_SAMPLES // 2:
+      block = np.zeros((FRAME_SAMPLES, NUM_CHANNELS), dtype=np.float32)
+    else:
+      block = None
+    if block is None:
+      time.sleep(0.001)
+      return
+    with self._params_lock:
+      p = dataclasses.replace(self.params)
+      mc_tokens = list(self._musiccoca_tokens)
+
+    t0 = time.perf_counter()
+    frame = self.system.step_audio(
+        block,
+        musiccoca_tokens=mc_tokens,
+        role=self.role,
+        temperature=p.temperature,
+        top_k=p.top_k,
+        cfg_musiccoca=p.cfg_musiccoca,
+    )
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+
+    late = self.ring_buffer.available - (cushion + 2 * FRAME_SAMPLES)
+    if late > 0:  # the input runs faster than the output: don't build up delay
+      self.ring_buffer.skip(late + FRAME_SAMPLES)
+    if not self._primed:
+      self.ring_buffer.write(np.zeros((cushion, NUM_CHANNELS), np.float32), epoch=epoch)
+    if self.ring_buffer.write(frame, epoch=epoch):
+      self._primed = True
+    self._update_meters(frame, dt_ms)
 
   def _generate_next_frame(self) -> None:
     epoch = self.ring_buffer.epoch
@@ -1161,7 +1359,9 @@ class TorchRealtimeEngine:
 
     # Dropped if playback stopped or the model was reset while it was generated.
     self.ring_buffer.write(frame, epoch=epoch)
+    self._update_meters(frame, dt_ms)
 
+  def _update_meters(self, frame: np.ndarray, dt_ms: float) -> None:
     left_rms, right_rms = np.sqrt(np.mean(frame**2, axis=0)).tolist()
     mono = frame.mean(axis=1)
     ds = mono[:: max(1, len(mono) // 64)][:64].tolist()
@@ -1258,6 +1458,7 @@ class MagentaRTA2ATorchSystem:
       group_size: int | None = 64,
       active_codebooks: int | None = 8,
       use_cuda_graph: bool = True,
+      load_musiccoca: bool = True,
   ):
     from .load_weights import load_spectrostream_encoder_weights
     from .spectrostream import SpectroStreamEncoder
@@ -1311,7 +1512,8 @@ class MagentaRTA2ATorchSystem:
         device=self.device,
         use_cuda_graph=use_cuda_graph,
     )
-    self.musiccoca = WindowsMusicCoCaWrapper(Path(resources_dir) if resources_dir else None)
+    if load_musiccoca:
+      self.musiccoca = WindowsMusicCoCaWrapper(Path(resources_dir) if resources_dir else None)
 
   def reset(self) -> None:
     self.runner.reset_state()

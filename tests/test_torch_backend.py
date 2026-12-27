@@ -289,9 +289,9 @@ def test_model_list_and_format_per_model(tiny_engine, tmp_path, monkeypatch):
   from magenta_rt.torch import download, system
 
   names = ("mrt2_small", "mrt2_base", "mrt3_base")
-  monkeypatch.setattr(download, "list_local_checkpoints", lambda: list(names))
-  assert tiny_engine.get_ui_state()["localModels"] == ["mrt2_base", "mrt2_small", "mrt2_tiny"]
-  tiny_engine.select_model_async("mrt3_base")
+  monkeypatch.setattr(download, "list_local_checkpoints", lambda: [*names, "something_else"])
+  assert tiny_engine.get_ui_state()["localModels"] == sorted((*names, "mrt2_tiny"))
+  tiny_engine.select_model_async("something_else")
   assert tiny_engine._pending_model is None
 
   # Startup options must not leak into the model that is switched to.
@@ -633,3 +633,203 @@ def test_depthformer_logits_match_jax(model_name, frames):
       [expected[:, q, 6 + q * 1024 : 6 + (q + 1) * 1024] for q in range(12)], axis=1
   )
   np.testing.assert_allclose(got, expected, atol=5e-3, rtol=1e-3)
+
+
+class _FakeStream:
+  """Stands in for ``sounddevice.InputStream``; tests push audio themselves."""
+
+  opened: list["_FakeStream"] = []
+
+  def __init__(self, device, channels, callback, **_):
+    self.device, self.channels, self.callback = device, channels, callback
+    self.active = False
+    _FakeStream.opened.append(self)
+
+  def start(self):
+    if self.device == 13:
+      raise OSError("device is busy")
+    self.active = True
+
+  def stop(self):
+    self.active = False
+
+  def close(self):
+    pass
+
+  def play(self, block):
+    for start in range(0, len(block), 480):
+      self.callback(block[start : start + 480], 480, None, None)
+
+
+@pytest.fixture
+def fake_sounddevice(monkeypatch):
+  import sys
+  import types
+
+  apis = [
+      {"name": "MME", "default_input_device": 0},
+      {"name": "Windows WASAPI", "default_input_device": 2},
+  ]
+  devices = [
+      {"name": "Mic (MME)", "hostapi": 0, "max_input_channels": 2},
+      {"name": "Speakers", "hostapi": 1, "max_input_channels": 0},
+      {"name": "Mic", "hostapi": 1, "max_input_channels": 1},
+      {"name": "Guitar", "hostapi": 1, "max_input_channels": 8},
+  ]
+  devices += [devices[3]] * 10
+  monkeypatch.setattr(_FakeStream, "opened", [])
+  monkeypatch.setitem(sys.modules, "sounddevice", types.SimpleNamespace(
+      query_hostapis=lambda i=None: apis if i is None else apis[i],
+      query_devices=lambda i=None, kind=None: devices if i is None else devices[i],
+      WasapiSettings=lambda **_: "wasapi",
+      InputStream=_FakeStream,
+  ))
+
+
+def test_live_input_devices_channels_and_level(fake_sounddevice):
+  from magenta_rt.torch.live_input import LiveInput
+
+  live = LiveInput()
+  assert live.list_devices()[:2] == [{"id": 2, "name": "Mic"}, {"id": 3, "name": "Guitar"}]
+  live.gain_db = 0.0
+  live.open()  # the WASAPI default, not the MME one
+  assert (live.is_live, _FakeStream.opened[-1].device, _FakeStream.opened[-1].channels) == (True, 2, 1)
+  live.device = 3
+  live.open()
+  stream = _FakeStream.opened[-1]
+  assert not _FakeStream.opened[-2].active and stream.channels == 2
+  left_right = np.tile(np.float32([[0.25, -0.5]]), (FRAME_SAMPLES, 1))
+  stream.play(left_right)
+  assert live.level == pytest.approx(0.5) and live.next_block() is None  # only measured
+  live.capturing = True
+  for channel, want in (("stereo", (0.25, -0.5)), ("left", (0.25, 0.25)), ("right", (-0.5, -0.5))):
+    live.channel = channel
+    stream.play(left_right)
+    np.testing.assert_allclose(live.next_block()[[0, -1]], [want, want])
+  for i in range(5):  # a stall must not add lasting delay
+    stream.play(np.full((FRAME_SAMPLES, 2), i / 10, dtype=np.float32))
+  assert live.next_block()[0, 0] == pytest.approx(0.4) and live.next_block() is None
+  stream.active = False
+  assert "stopped" in live.error
+  live.device = 13
+  live.open()
+  assert "busy" in live.error and not live.is_live
+
+
+class _FakeA2ASystem:
+  """Answers with the input times two."""
+
+  def __init__(self):
+    self.calls = []
+
+  def reset(self):
+    pass
+
+  def step_audio(self, block, **kwargs):
+    self.calls.append(kwargs)
+    return block * 2.0
+
+
+@pytest.fixture
+def switchable_engine(tiny_engine, tmp_path, monkeypatch, fake_sounddevice):
+  """Knows a downloaded ``mrt3_base`` (fake) and rebuilds ``mrt2_tiny`` for real."""
+  from magenta_rt.torch import download
+
+  engine = tiny_engine
+  checkpoint = tmp_path / "mrt3_base.safetensors"
+  checkpoint.touch()
+  monkeypatch.setattr(
+      download, "get_checkpoint_path",
+      lambda name: checkpoint if name == "mrt3_base" else tmp_path / "missing",
+  )
+  build = engine._build_system
+  engine.fail = None
+
+  def fake_build(name, *args, **kwargs):
+    assert engine.system is None  # two models don't fit on the card
+    if name != "mrt3_base":
+      return build(name, *args, **kwargs)
+    if engine.fail:
+      raise RuntimeError(engine.fail)
+    return _FakeA2ASystem()
+
+  engine._build_system = fake_build
+  engine.enable_audio = True
+  engine._start_audio_stream = lambda: None
+  engine.start()
+  return engine
+
+
+def _switch(engine, name):
+  engine.select_model_async(name)
+  _wait_for(lambda: engine.get_ui_telemetry()["loadingModel"] is None)
+
+
+def test_mrt3_plays_along_with_the_live_input(switchable_engine):
+  engine = switchable_engine
+  engine.set_param(0, 0.7)
+  revision = engine.get_ui_telemetry()["paramsRevision"]
+  _switch(engine, "mrt3_base")
+  state = engine.get_ui_state()
+  assert state["modelName"] == "mrt3_base" and state["liveInput"]["active"]
+  assert state["paramsRevision"] == revision + 1
+  assert (state["params"]["temperature"], state["params"]["topk"]) == (1.0, 30)
+
+  engine.set_live_input({"role": "drums", "gainDb": 0, "channel": "left", "device": 3})
+  engine.set_live_input({"role": "tuba", "gainDb": float("nan"), "channel": "up"})  # ignored
+  stream = _FakeStream.opened[-1]
+  engine.set_playing(True)
+  time.sleep(0.05)
+  assert not engine.system.calls and engine.ring_buffer.available == 0  # waits for input
+  stream.play(np.full((FRAME_SAMPLES, 2), 0.25, dtype=np.float32))
+  _wait_for(lambda: engine.ring_buffer.available)
+  assert engine.system.calls[0]["role"] == "drums"
+  cushion = 960
+  engine._output_gain = 0.5
+  out = engine.render_audio(FRAME_SAMPLES + cushion)
+  assert not out[:cushion].any()
+  np.testing.assert_allclose(out[cushion:], 0.25)
+  assert not engine.render_audio(480).any() and not engine._primed  # ran dry
+  stream.play(np.full((FRAME_SAMPLES, 2), 0.25, dtype=np.float32))
+  _wait_for(lambda: engine._primed)
+  assert engine.ring_buffer.available == FRAME_SAMPLES + cushion  # cushion is back
+
+  # Input that outpaces the output must not build up delay.
+  for n in range(2, 12):
+    stream.play(np.zeros((FRAME_SAMPLES, 2), dtype=np.float32))
+    _wait_for(lambda: len(engine.system.calls) > n)
+  assert engine.ring_buffer.available <= cushion + 3 * FRAME_SAMPLES
+
+  _switch(engine, "mrt2_tiny")
+  assert not stream.active and not engine.get_ui_state()["liveInput"]["active"]
+  assert engine.params.temperature == 0.7 and engine.params.top_k == 40
+
+
+def test_mrt3_without_input_and_failed_switch(switchable_engine):
+  engine = switchable_engine
+  engine.fail = "out of memory"
+  _switch(engine, "mrt3_base")
+  state = engine.get_ui_state()
+  assert state["modelName"] == "mrt2_tiny" and "out of memory" in state["modelError"]
+  engine.set_playing(True)
+  _wait_for(lambda: engine.ring_buffer.available)  # the old model still plays
+  engine.set_playing(False)
+
+  build = engine._build_system
+  engine._build_system = lambda *_: (_ for _ in ()).throw(RuntimeError("no memory left"))
+  _switch(engine, "mrt3_base")  # the old model doesn't load again either
+  engine.set_playing(True)
+  engine.reset_model()
+  _wait_for(lambda: not engine.is_playing)
+  engine._build_system = build
+  _switch(engine, "mrt2_tiny")  # another try is possible
+  assert engine.system is not None and engine._thread.is_alive()
+
+  engine.fail = None
+  engine.set_live_input({"device": "none"})
+  _switch(engine, "mrt3_base")
+  assert engine.get_ui_state()["modelError"] is None
+  engine.set_playing(True)
+  _wait_for(lambda: engine._primed)
+  time.sleep(0.05)
+  assert len(engine.system.calls) == 1  # paced by the output, which nobody reads here
