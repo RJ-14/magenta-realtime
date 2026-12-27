@@ -29,6 +29,7 @@
 #include <functional>
 #include <iostream>
 #include <thread>
+#include <vector>
 
 namespace magentart {
 namespace windows {
@@ -54,6 +55,14 @@ class WasapiAudioOutput {
 
  private:
   void audio_thread() {
+    // Reopen when the device disappears or the default device changes under us.
+    while (running_.load(std::memory_order_relaxed)) {
+      run_stream();
+      for (int i = 0; i < 10 && running_.load(std::memory_order_relaxed); ++i) Sleep(100);
+    }
+  }
+
+  void run_stream() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     IMMDeviceEnumerator* enumerator = nullptr;
@@ -180,6 +189,14 @@ class WasapiAudioInput {
 
  private:
   void capture_thread() {
+    // Reopen when the device disappears or the default device changes under us.
+    while (running_.load(std::memory_order_relaxed)) {
+      run_stream();
+      for (int i = 0; i < 10 && running_.load(std::memory_order_relaxed); ++i) Sleep(100);
+    }
+  }
+
+  void run_stream() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     IMMDeviceEnumerator* enumerator = nullptr;
@@ -253,21 +270,31 @@ class WasapiAudioInput {
 
     client->Start();
     std::cout << "[WASAPI-In] Started 48 kHz stereo float32 capture stream\n";
+    std::vector<float> silence;
 
     while (running_.load(std::memory_order_relaxed)) {
       WaitForSingleObject(event_handle, 50);
       UINT32 packet_len = 0;
-      while (SUCCEEDED(capture->GetNextPacketSize(&packet_len)) && packet_len > 0) {
+      HRESULT hr = S_OK;
+      while (SUCCEEDED(hr = capture->GetNextPacketSize(&packet_len)) && packet_len > 0) {
         BYTE* data = nullptr;
         UINT32 num_frames = 0;
         DWORD buf_flags = 0;
         if (SUCCEEDED(capture->GetBuffer(&data, &num_frames, &buf_flags, nullptr, nullptr))) {
-          if (num_frames > 0 && !(buf_flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
+          // A silent packet still stands for time that passed: deliver it as zeros,
+          // or the model stalls whenever the input goes quiet.
+          if (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) {
+            silence.assign(static_cast<std::size_t>(num_frames) * 2, 0.0f);
+            cb_(silence.data(), num_frames);
+          } else if (num_frames > 0) {
             cb_(reinterpret_cast<const float*>(data), num_frames);
           }
           capture->ReleaseBuffer(num_frames);
+        } else {
+          break;
         }
       }
+      if (FAILED(hr)) break;  // device unplugged or its format changed
     }
 
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);

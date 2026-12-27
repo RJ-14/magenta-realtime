@@ -203,11 +203,13 @@ def main() -> None:
 
   if args.export:
     from magenta_rt.torch.export_libtorch import export_torchscript
+    from magenta_rt.torch.quantize import model_format
 
-    is_base = args.model in ("mrt2_base", "mrt3_base")
-    group_size = 64 if is_base else 32
-    active_q = 8 if is_base else None
-    suffix = "_w4a32_q8.pt" if is_base else "_w4a32.pt"
+    bits, group_size = model_format(args.model)
+    # mrt3_base needs the shortcut to run in real time; the MRT2 models don't.
+    active_q = 8 if args.model == "mrt3_base" else None
+    # Keep in sync with export_file_name() in core/windows/cuda_realtime_runner.h.
+    suffix = f"_w{bits}a32_q{active_q or 12}.pt"
     out_pt = Path(args.export_dir) / f"{args.model}{suffix}"
     enc_ckpt = get_encoder_checkpoint_path(args.download_dir) if args.model == "mrt3_base" else None
 
@@ -217,7 +219,7 @@ def main() -> None:
         output_path=out_pt,
         checkpoint_path=ckpt,
         encoder_checkpoint_path=enc_ckpt,
-        bits=4,
+        bits=bits,
         group_size=group_size,
         active_codebooks=active_q,
     )

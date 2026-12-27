@@ -16,6 +16,10 @@
 
 from __future__ import annotations
 
+import dataclasses
+import threading
+import time
+
 import numpy as np
 import pytest
 import torch
@@ -180,18 +184,218 @@ def test_windows_server_websocket_bridge():
     with client.websocket_connect("/ws") as ws:
       ws.send_json({"type": "param", "index": 0, "value": 1.35})
       ws.send_json({"type": "kbdNote", "note": 60, "on": True})
-      # Drain state messages until we see updated temperature & active note
-      seen_update = False
-      for _ in range(5):
+      ws.send_json({"type": "param", "index": "bogus", "value": None})  # must not disconnect
+      ws.send_json({"type": "textPrompts", "value": [{"text": "jazz", "weight": 1.0}], "seq": 7})
+      ws.send_json({"type": "uiReady"})
+      events, full_states = [], []
+      for _ in range(40):
         msg = ws.receive_json()
-        if msg.get("kind") == "state":
-          st = msg["payload"]
-          if abs(st["params"]["0"] - 1.35) < 1e-4 and 60 in st["activeNotes"]:
-            seen_update = True
-            break
-      assert seen_update
+        if msg["kind"] == "event":
+          events.append(msg["payload"])
+        elif "params" in msg["payload"]:
+          full_states.append(msg["payload"])
+        else:
+          # Periodic updates must not carry anything the user may be editing.
+          assert "textPrompts" not in msg["payload"]
+        if events and full_states:
+          break
+      assert events == [{"name": "promptsApplied", "value": 7}]
+      (state,) = full_states
+      assert state["params"]["temperature"] == pytest.approx(1.35)
+      assert state["textPrompts"] == [{"text": "jazz", "weight": 1.0}]
+      assert 60 in state["activeNotes"]
   finally:
     engine.stop()
+
+
+@pytest.fixture
+def tiny_engine():
+  engine = TorchRealtimeEngine(
+      model_name="mrt2_tiny", device="cpu", bits=4, use_cuda_graph=False, enable_audio=False
+  )
+  yield engine
+  engine.stop()
+
+
+def _wait_for(condition, timeout=20.0):
+  deadline = time.monotonic() + timeout
+  while not condition():
+    assert time.monotonic() < deadline, "timed out"
+    time.sleep(0.005)
+
+
+def test_engine_primes_then_plays_and_stops_clean(tiny_engine):
+  engine = tiny_engine
+  engine.set_param(8, 0)  # smallest buffer
+  engine.start()
+  engine.set_playing(True)
+  _wait_for(lambda: engine.ring_buffer.available >= 2048)
+  assert engine.render_audio(480).shape == (480, 2)
+  assert engine.get_ui_telemetry()["metrics"]["droppedFrames"] == 0
+  engine.set_playing(False)
+  time.sleep(0.3)  # a frame that was in flight must not reach the cleared buffer
+  assert engine.ring_buffer.available == 0
+  assert not engine.render_audio(480).any()
+
+
+def test_engine_resets_only_on_the_inference_thread(tiny_engine):
+  engine = tiny_engine
+  threads = []
+  original = engine.system.reset
+  engine.system.reset = lambda: (threads.append(threading.current_thread().name), original())
+  engine.start()
+  engine.set_playing(True)
+  engine.set_param(31, 1.0)
+  _wait_for(lambda: threads)
+  assert threads == ["mrt-inference"]
+
+
+def test_engine_applies_only_the_newest_prompt(tiny_engine):
+  engine = tiny_engine
+  seen, applied = [], []
+  gate = threading.Event()
+
+  def slow_encode(prompts):
+    seen.append(prompts[0]["text"])
+    gate.wait(5.0)
+    return [len(seen)] * 12
+
+  engine.musiccoca.encode_weighted_prompts = slow_encode
+  engine.start()
+  engine.set_text_prompts([{"text": "a", "weight": 1.0}], lambda: applied.append("a"))
+  _wait_for(lambda: seen == ["a"])
+  for text in "bcd":
+    engine.set_text_prompts([{"text": text, "weight": 1.0}], lambda t=text: applied.append(t))
+  gate.set()
+  _wait_for(lambda: applied == ["a", "b", "c", "d"])
+  assert seen == ["a", "d"]
+  assert engine._musiccoca_tokens == [2] * 12
+
+
+
+def test_removing_all_prompts_keeps_the_style(tiny_engine):
+  engine = tiny_engine
+  engine.musiccoca._backend = object()  # would fail if anything were encoded
+  engine._musiccoca_tokens = [7] * 12
+  engine.start()
+  for prompts in ([], [{"text": " ", "weight": 1.0}], [{"text": "a", "weight": 0.0}]):
+    done = threading.Event()
+    engine.set_text_prompts(prompts, done.set)
+    assert done.wait(10.0)
+    assert engine._musiccoca_tokens == [7] * 12
+
+
+def test_model_list_and_format_per_model(tiny_engine, tmp_path, monkeypatch):
+  from magenta_rt.torch import download, system
+
+  names = ("mrt2_small", "mrt2_base", "mrt3_base")
+  monkeypatch.setattr(download, "list_local_checkpoints", lambda: list(names))
+  assert tiny_engine.get_ui_state()["localModels"] == ["mrt2_base", "mrt2_small", "mrt2_tiny"]
+  tiny_engine.select_model_async("mrt3_base")
+  assert tiny_engine._pending_model is None
+
+  # Startup options must not leak into the model that is switched to.
+  checkpoint = tmp_path / "weights"
+  checkpoint.touch()
+  monkeypatch.setattr(download, "get_checkpoint_path", lambda name: checkpoint)
+  built = {}
+
+  class FakeSystem:
+    device = torch.device("cpu")
+
+    def __init__(self, size, bits, group_size, **_):
+      built[size] = (bits, group_size)
+
+    def prefill_silence(self, num_frames):
+      pass
+
+  monkeypatch.setattr(system, "MagentaRTTorchSystem", FakeSystem)
+  tiny_engine._switch_model("mrt2_small")
+  tiny_engine._switch_model("mrt2_base")
+  assert built == {"mrt2_small": (8, 64), "mrt2_base": (4, 64)}
+  tiny_engine._build_system("mrt2_small", None, "cpu", bits=0)
+  assert built["mrt2_small"] == (None, None)  # 0 means FP32
+  assert tiny_engine.model_name == "mrt2_base"
+
+def test_output_gain_glides_and_midi_gate_follows_notes(tiny_engine):
+  engine = tiny_engine
+  engine._playing = engine._primed = True
+  engine.ring_buffer.write(np.ones((4800, 2), dtype=np.float32))
+  first = engine.render_audio(480)[:, 0]
+  assert first[0] == 0.0 and first[-1] == pytest.approx(0.5)
+  assert np.abs(np.diff(first)).max() < 0.01
+  engine.set_param(45, 1.0)  # MIDI gate without notes held: fades to silence
+  assert engine.render_audio(480)[-1, 0] == pytest.approx(0.0)
+  engine.note_event(60, True)
+  assert engine.render_audio(480)[-1, 0] == pytest.approx(0.5)
+
+
+@torch.no_grad()
+def test_refined_4bit_quantization_is_never_worse():
+  torch.manual_seed(0)
+  w = torch.randn(64, 256) ** 3
+  w[3] = 0.25  # constant row
+  def group_error(refine):
+    packed = pack_affine_weights(w, bits=4, group_size=32, refine=refine)
+    err = unpack_affine_weights(*packed, bits=4, group_size=32) - w
+    return err.reshape(64, 8, 32).pow(2).sum(-1)
+  plain, refined = group_error(False), group_error(True)
+  assert (refined <= plain + 1e-6).all()
+  assert refined.sum() < 0.95 * plain.sum()
+
+
+@torch.no_grad()
+def test_gptq_lowers_output_error_on_unseen_inputs():
+  from magenta_rt.torch.gptq import gptq_quantize
+
+  torch.manual_seed(0)
+  weight = torch.randn(32, 256) * 0.02
+  mix = torch.randn(40, 256)  # correlated inputs, like real activations
+  inputs = torch.randn(3000, 40) @ mix + 0.3 * torch.randn(3000, 256)
+
+  def output_error(packed):
+    diff = unpack_affine_weights(*packed, bits=4, group_size=64) - weight
+    return (inputs[2000:] @ diff.T).norm()
+
+  plain = output_error(pack_affine_weights(weight, bits=4, group_size=64, refine=True))
+  tuned = output_error(gptq_quantize(weight, inputs[:2000], bits=4, group_size=64))
+  assert tuned < 0.6 * plain
+  # A layer that never got a useful input must still give finite weights.
+  assert all(t.isfinite().all() for t in gptq_quantize(weight, torch.zeros(4, 256))[1:])
+
+
+def test_calibrated_weights_are_saved_and_used(tmp_path, monkeypatch):
+  from magenta_rt.torch import gptq, load_weights
+  from magenta_rt.torch.quantize import calibrated_path
+
+  torch.manual_seed(0)
+  source = MagentaRTTorchSampler("mrt2_tiny").eval()
+  monkeypatch.setattr(
+      load_weights,
+      "load_checkpoint_weights",
+      lambda df, ss, path: df.load_state_dict(source.depthformer.state_dict()),
+  )
+  checkpoint = tmp_path / "mrt2_tiny.safetensors"
+  checkpoint.write_bytes(b"weights")
+  path = gptq.calibrate_checkpoint(
+      "mrt2_tiny", checkpoint, device="cpu", group_size=32, frames=4
+  )
+  assert path == calibrated_path(checkpoint, 4, 32)
+
+  def prepared(ckpt):
+    sampler = MagentaRTTorchSampler("mrt2_tiny").eval()
+    sampler.depthformer.load_state_dict(source.depthformer.state_dict())
+    sampler.prepare_for_inference("cpu", bits=4, group_size=32, checkpoint=ckpt)
+    return {k: v for k, v in sampler.depthformer.state_dict().items() if k.endswith("qweight")}
+
+  def layers_changed():
+    a, b = prepared(None), prepared(checkpoint)
+    return [not torch.equal(a[k], b[k]) for k in a]
+
+  changed = layers_changed()
+  assert changed and all(changed)  # every layer was recorded and calibrated
+  checkpoint.write_bytes(b"other weights")
+  assert not any(layers_changed())
 
 
 def test_torchscript_export_roundtrip(tmp_path):
@@ -356,3 +560,76 @@ def test_jax_to_torch_parity_depthformer_and_spectrostream():
     )
 
 
+@pytest.mark.parametrize("model_name,frames", [("mrt2_tiny", 32), ("mrt3_base", 56)])
+def test_depthformer_logits_match_jax(model_name, frames):
+  """Compares predictions, not waveforms: forced tokens give equal audio from any model.
+
+  Every parameter is random (attention sinks and query scales start at zero, which
+  hides errors in them), and the sequence is longer than the attention window.
+  """
+  jax = pytest.importorskip("jax")
+  jnp = pytest.importorskip("jax.numpy")
+  sl_jax = pytest.importorskip("sequence_layers.jax")
+  import flax.linen as nn_flax
+  from magenta_rt.config import XS
+  from magenta_rt.jax import model as jax_model
+  from magenta_rt.torch.depthformer import Depthformer, get_depthformer_config
+
+  base = jax_model.MagentaRTA2A if model_name == "mrt3_base" else jax_model.MagentaRTMIDIBase
+  tiny = type("Tiny", (base,), dict(
+      encoder_size=XS, decoder_temporal_size=XS, decoder_depth_size=XS,
+      compute_dtype=jnp.float32, param_dtype=jnp.float32,
+  ))()
+  config = dataclasses.replace(
+      get_depthformer_config(model_name), encoder_spec=XS, temporal_spec=XS, depth_spec=XS
+  )
+
+  rng = np.random.RandomState(0)
+  cond = np.concatenate([
+      rng.randint(0, c.codebook_size, (1, frames, c.rvq_truncation_level)) + c.token_offset
+      for c in config.input_configs
+  ], axis=-1).astype(np.int32)
+  targets = rng.randint(0, 1024, (1, frames, 12)).astype(np.int32) + 6 + np.arange(12, dtype=np.int32) * 1024
+  mask = jnp.ones((1, frames), dtype=jnp.bool_)
+
+  class _Logits(nn_flax.Module):
+    @nn_flax.compact
+    def __call__(self):
+      df = tiny.depthformer_config().make()
+      enc = df.encoder.body(sl_jax.Sequence(jnp.array(cond), mask), training=False)
+      return df.decoder(
+          sl_jax.Sequence(jnp.array(targets), mask), training=False, constants={"source": enc}
+      ).values
+
+  params = nn_flax.unbox(_Logits().init(jax.random.PRNGKey(0))["params"])
+  params = jax.tree_util.tree_map(
+      lambda a: np.asarray(a) + 0.3 * rng.randn(*a.shape).astype(np.float32) * (np.std(a) or 1.0),
+      params,
+  )
+  expected = np.asarray(_Logits().apply({"params": params}))
+
+  model = Depthformer(config).eval()
+  load_depthformer_weights(model, params["depthformer"])
+  model.finalize_for_inference()
+  logits = []
+  sample = model._sample_window_logits
+
+  def capture(window, *args):
+    cap = config.soft_cap_logits
+    logits.append((torch.tanh(window / cap) * cap)[0, 0].numpy())
+    return sample(window, *args)
+
+  model._sample_window_logits = capture
+  state = model.init_state(1, torch.device("cpu"))
+  with torch.no_grad():
+    for t in range(frames):
+      _, state = model.step(
+          torch.from_numpy(cond[:, t : t + 1]), state,
+          forced_output=torch.from_numpy(targets[:, t]),
+      )
+  got = np.stack(logits).reshape(frames, 12, 1024)
+  expected = expected.reshape(frames, 12, -1)
+  expected = np.stack(
+      [expected[:, q, 6 + q * 1024 : 6 + (q + 1) * 1024] for q in range(12)], axis=1
+  )
+  np.testing.assert_allclose(got, expected, atol=5e-3, rtol=1e-3)

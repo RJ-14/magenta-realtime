@@ -31,16 +31,22 @@ nvcc_flags = [
     "--use_fast_math",
     "-lineinfo",
 ]
-cxx_flags = ["/O2"] if os.name == "nt" else ["-O3"]
+cxx_flags = ["/O2", "/std:c++17"] if os.name == "nt" else ["-O3"]
 
 setup(
     name="magenta_rt_cuda",
-    version="0.1.0",
-    description="Pascal-friendly W4A32/W8A32 CUDA GEMV kernels for Magenta RealTime",
+    version="0.2.0",
+    description="Pascal-friendly W4A32/W8A32 CUDA kernels for Magenta RealTime",
     ext_modules=[
         CUDAExtension(
             name="magenta_rt_cuda",
-            sources=["torch_ops.cpp", "torch_library_ops.cpp", "w4a32_gemv.cu"],
+            sources=[
+                "torch_ops.cpp",
+                "torch_library_ops.cpp",
+                "w4a32_gemv.cu",
+                "fused_ops.cu",
+            ],
+            depends=["torch_library_ops.h", "w4a32_gemv.cuh", "kernel_common.cuh"],
             extra_compile_args={"cxx": cxx_flags, "nvcc": nvcc_flags},
         )
     ],

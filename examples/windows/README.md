@@ -24,6 +24,29 @@ Budget is **40.0 ms / frame** (25 Hz, `RTF < 1.0`):
 | `mrt2_base` (2.4B, W4A32 g=64, 8 RVQs) | Python CUDA Graph | **28.96 ms** | 28.74 ms | 30.44 ms | 1.80 GB | **REAL-TIME (0.72×)** |
 | `mrt2_base` (2.4B, W4A32 g=64, 8 RVQs) | **Phase B Native C++ (`MagentaRTWindows.exe`)** | **29.01 ms** | 28.27 ms | 31.22 ms | 1.80 GB | **REAL-TIME (0.73×)** |
 
+These numbers predate the fused kernels in `core/cuda` 0.2.0. With them:
+
+| Pipeline (Python CUDA Graph) | Mean before | Mean after | P95 after | Change |
+|---|---|---|---|---|
+| `mrt2_small` (W4A32) | 14.0 ms | **10.8 ms** | 11.2 to 14.5 ms | 23 % less |
+| `mrt2_base` (W4A32 g=64, 8 RVQs) | 33.7 ms | **29.1 ms** | 30.0 to 34.9 ms | about 14 % less |
+| `mrt3_base` audio-to-audio | 49.5 ms | **32.5 ms** | 34.3 to 39.7 ms | about 34 % less |
+
+Average of two alternating 200-frame runs per version, untrained weights, silent input. The card heated from 66 to 82 °C and lowered its clock (1708 to 1202-1544 MHz) during the later runs, so the `mrt2_base` and `mrt3_base` changes are approximate, and "before" is slower here than in the older table. One `mrt3_base` run after the change had a P99 of 42.6 ms, so a hot card can still miss single frames.
+
+## Updating
+
+After pulling changes to `core/cuda`, rebuild it from the **x64 Native Tools Command Prompt for VS 2022**:
+
+```bat
+.venv\Scripts\activate.bat
+set DISTUTILS_USE_SDK=1
+set TORCH_CUDA_ARCH_LIST=6.1+PTX
+pip install --no-build-isolation --force-reinstall --no-deps ./core/cuda
+```
+
+`bench_cuda.py` prints whether the fused kernels are in use. Without them everything still runs, only slower.
+
 ## Quick Start
 
 Open **x64 Native Tools Command Prompt for VS 2022** in the repo root and run:
@@ -38,7 +61,7 @@ powershell -ExecutionPolicy Bypass -File examples\windows\install_windows.ps1
 .venv\Scripts\activate.bat
 
 REM MRT2 Small (230M):
-python examples\windows\bench_cuda.py --model mrt2_small --bits 4 --steps 100
+python examples\windows\bench_cuda.py --model mrt2_small --bits 8 --steps 100
 
 REM MRT2 Base (2.4B, W4A32 g=64, 8 RVQs):
 python examples\windows\bench_cuda.py --model mrt2_base --bits 4 --group-size 64 --active-codebooks 8 --steps 100
@@ -49,15 +72,29 @@ python examples\windows\a2a_live_windows.py --bench 100
 
 ### 2. Run MRT2 Live Real-Time App (Phase A+ Web Server or Phase B Native C++ App)
 
+**Once (recommended): calibrate the 4-bit weights of `mrt2_base`.** Plain 4-bit rounding makes it follow the prompt less well than the full-precision model. Calibration (GPTQ) lets the model play 16 styles, records what every layer sees, and picks 4-bit weights with far less error for those inputs. Format and speed stay the same. On a P4000 it took 18 minutes for `mrt2_base` and used up to 31 GB of RAM. Stop the app first.
+```bat
+python -m magenta_rt.torch.gptq mrt2_base
+```
+The result goes into `checkpoints\calibrated\` and is used automatically by the app, the benchmark and new `.pt` exports with the same group size. Delete the file to go back to plain rounding.
+
 **Phase A+ (FastAPI + WebSocket + Official MRT2 React UI):**
 ```bat
 python examples\windows\server.py ^
     --model mrt2_base ^
     --checkpoint "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\checkpoints\mrt2_base.safetensors" ^
-    --resources "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\resources" ^
-    --bits 4 --group-size 64 --active-codebooks 8
+    --resources "%USERPROFILE%\Documents\Magenta\magenta-rt-v3\resources"
 ```
+The weight format is chosen per model: 8-bit for `mrt2_small`, 4-bit for `mrt2_base`. Use `--bits` and `--group-size` to override it.
 Then open **http://127.0.0.1:8765** in Edge/Chrome.
+
+The full interface needs one build (Node.js required); without it the server shows a simple page with the prompt, prompt strength, temperature and top-k:
+```bat
+cd examples
+npm install
+npm --prefix mrt2/ui run build
+```
+If another checkout already has it, add `--ui-dir path\to\examples\mrt2\ui\dist` instead.
 
 **Phase B (Native Windows C++20 Standalone App — WASAPI + WinMM MIDI + WebView2):**
 See [examples/windows/native/README.md](native/README.md).
