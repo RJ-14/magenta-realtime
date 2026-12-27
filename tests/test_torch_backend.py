@@ -800,7 +800,9 @@ def test_mrt3_plays_along_with_the_live_input(switchable_engine):
     _wait_for(lambda: len(engine.system.calls) > n)
   assert engine.ring_buffer.available <= cushion + 3 * FRAME_SAMPLES
 
+  assert engine.get_ui_telemetry()["metrics"]["droppedFrames"] > 0
   _switch(engine, "mrt2_tiny")
+  assert engine.get_ui_telemetry()["metrics"]["droppedFrames"] == 0
   assert not stream.active and not engine.get_ui_state()["liveInput"]["active"]
   assert engine.params.temperature == 0.7 and engine.params.top_k == 40
 

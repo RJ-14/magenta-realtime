@@ -97,6 +97,7 @@ Average of two alternating 200-frame runs per version, untrained weights, silent
 - `TorchRealtimeEngine` runs MRT3 with live input (`magenta_rt/torch/live_input.py`). `server.py` injects a "Live input" bar into both the simple page and the prebuilt React page, so no UI rebuild is needed.
 - **Pacing:** the input stream sets the pace. The output starts behind a cushion of 10, 20 or 40 ms (the buffer setting), rebuilds it after a dropout, and both rings are trimmed so delay can't build up.
 - **Switching:** the old model is freed before the new one loads. If the new one fails, the old one is loaded again and the page shows the error. MRT2 and MRT3 keep their own temperature, top-k and prompt strength.
+- **P4000 check with a real microphone (output muted, sound not judged):** MRT3 for 60 s: mean 24.0 ms, slowest 31.2 ms, no dropouts. Changing input, channel and role while playing caused 2 dropouts in 61 s. Switching takes 85 to 110 s, and GPU memory didn't grow over four switches.
 
 ## 3. Most Recent Fix & Immediate Next Steps
 - **Root cause of earlier echoey / non-musical output:** `mrt2_base` has a 20-second (500-frame) receptive field and sounded echoey/slurred when started from a cold zero KV cache. Adding **100-frame silent prefill** (matching the Mac app's `prefill_silence` using `SILENT_SPECTROSTREAM_TOKENS` via `forced_output`) fixed the offline WAV quality ("pretty good now actually").

@@ -1059,6 +1059,8 @@ class TorchRealtimeEngine:
     self.model_name = name
     self.checkpoint_path = checkpoint
     self._reset_requested.clear()
+    with self._metrics_lock:
+      self._dropped_frames = 0
     if was_live != self.is_live_model:
       with self._params_lock:
         mine = {key: getattr(self.params, key) for key in self._other_sampling}
